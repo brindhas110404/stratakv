@@ -6,7 +6,7 @@
 //
 // The sequence number is a counter that increases with every write. A Delete
 // is not a removal; it is a new entry with type kDeletion (a "tombstone").
-// This matters in Week 2+: an older value for the key may still sit in a file
+// This matters in Stage 2+: an older value for the key may still sit in a file
 // on disk, and the tombstone is what hides it.
 //
 // Entries are ordered by user_key ascending, then sequence number DESCENDING,
@@ -15,10 +15,12 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 
 #include "internal_key.h"
+#include "iterator.h"
 #include "skiplist.h"
 
 namespace stratakv {
@@ -56,13 +58,20 @@ class MemTable {
   // kNotPresent: this memtable has no entry for key.
   LookupResult Get(std::string_view key, std::string* value) const;
 
-  // Rough bytes used; Week 2 uses this to decide when to flush to disk.
+  // Rough bytes used; the DB flushes the memtable to disk when this passes
+  // Options::write_buffer_size.
   size_t ApproximateMemoryUsage() const {
     return memory_usage_.load(std::memory_order_relaxed);
   }
   size_t NumEntries() const { return table_.size(); }
 
   Table::Iterator NewIterator() const { return Table::Iterator(&table_); }
+
+  // Iterator over internal keys (see iterator.h). Safe to use while the
+  // writer keeps adding; it may or may not see entries added after creation,
+  // which is why range scans also filter by sequence number.
+  // REQUIRES: the memtable outlives the iterator.
+  std::unique_ptr<InternalIterator> NewInternalIterator() const;
 
  private:
   Table table_;

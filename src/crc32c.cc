@@ -22,7 +22,7 @@ constexpr std::array<uint32_t, 256> kTable = MakeTable();
 
 }  // namespace
 
-// Simple table-driven version: one table lookup per byte. A later week can
+// Simple table-driven version: one table lookup per byte. A later stage can
 // swap in the SSE4.2 / ARMv8 CRC instructions and measure the speedup.
 uint32_t Extend(uint32_t crc, const char* data, size_t n) {
   uint32_t c = crc ^ 0xFFFFFFFFu;

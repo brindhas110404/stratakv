@@ -12,7 +12,8 @@
 namespace stratakv {
 namespace {
 
-constexpr char kHeader[] = "stratakv-manifest 1";
+constexpr char kHeader[] = "stratakv-manifest 2";
+constexpr char kHeaderV1[] = "stratakv-manifest 1";
 
 bool ParseU64(const std::string& s, uint64_t* out) {
   if (s.empty() || s.size() > 20) return false;
@@ -54,8 +55,11 @@ std::string EncodeManifest(const ManifestState& st) {
   body += "\nnext_file " + std::to_string(st.next_file_number);
   body += "\nlast_sequence " + std::to_string(st.last_sequence);
   body += "\nlog " + std::to_string(st.log_number);
-  body += "\ntables";
-  for (uint64_t t : st.tables) body += " " + std::to_string(t);
+  for (int level = 0; level < kNumLevels; ++level) {
+    if (st.levels[level].empty()) continue;
+    body += "\nlevel " + std::to_string(level);
+    for (uint64_t t : st.levels[level]) body += " " + std::to_string(t);
+  }
   body += "\n";
   char crc[32];
   std::snprintf(crc, sizeof(crc), "crc %08x\n",
@@ -81,20 +85,36 @@ Status DecodeManifest(const std::string& text, ManifestState* st) {
   ManifestState out;
   std::istringstream lines(body);
   std::string line;
-  if (!std::getline(lines, line) || line != kHeader) {
+  if (!std::getline(lines, line) || (line != kHeader && line != kHeaderV1)) {
     return Status::Corruption("MANIFEST has an unknown header");
   }
-  bool seen_next = false, seen_seq = false, seen_log = false, seen_tables = false;
+  const bool v1 = (line == kHeaderV1);
+  bool seen_next = false, seen_seq = false, seen_log = false, seen_tables = v1 ? false : true;
+  std::vector<bool> seen_level(kNumLevels, false);
   while (std::getline(lines, line)) {
     std::istringstream words(line);
     std::string field, value;
     words >> field;
-    if (field == "tables") {
+    if (field == "tables" && v1) {  // Stage 2 format: everything is level 0
       seen_tables = true;
       while (words >> value) {
         uint64_t n;
         if (!ParseU64(value, &n)) return Status::Corruption("MANIFEST: bad table number");
-        out.tables.push_back(n);
+        out.levels[0].push_back(n);
+      }
+      continue;
+    }
+    if (field == "level" && !v1) {
+      uint64_t level;
+      if (!(words >> value) || !ParseU64(value, &level) || level >= kNumLevels ||
+          seen_level[level]) {
+        return Status::Corruption("MANIFEST: bad level line");
+      }
+      seen_level[level] = true;
+      while (words >> value) {
+        uint64_t n;
+        if (!ParseU64(value, &n)) return Status::Corruption("MANIFEST: bad table number");
+        out.levels[level].push_back(n);
       }
       continue;
     }

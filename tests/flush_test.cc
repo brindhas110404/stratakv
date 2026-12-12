@@ -1,4 +1,4 @@
-// Week 2: memtable flushes to table files, reads across memory and files,
+// Stage 2: memtable flushes to table files, reads across memory and files,
 // MANIFEST-driven recovery and cleanup.
 #include <gtest/gtest.h>
 
@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <algorithm>
 #include <random>
 #include <thread>
 #include <vector>
@@ -16,11 +17,19 @@
 namespace stratakv {
 namespace {
 
+// These tests check Stage 2 behaviour (flushes and level-0 files), so they
+// turn compaction off by setting a trigger that is never reached.
+Options NoCompaction(Options o = Options{}) {
+  o.l0_compaction_trigger = 1000000;
+  o.l0_stop_writes_trigger = 1000001;
+  return o;
+}
+
 Options SmallBuffer(size_t bytes = 16 * 1024) {
   Options o;
   o.write_buffer_size = bytes;
   o.block_size = 1024;
-  return o;
+  return NoCompaction(o);
 }
 
 std::unique_ptr<DB> OpenOrDie(const std::string& path, const Options& o = SmallBuffer()) {
@@ -62,7 +71,7 @@ TEST(FlushTest, WritesSpillIntoTableFilesAndSurviveReopen) {
 
 TEST(FlushTest, ExplicitFlushAndEmptyFlush) {
   test::TempDir dir;
-  auto db = OpenOrDie(dir.path(), Options{});
+  auto db = OpenOrDie(dir.path(), NoCompaction());
   ASSERT_TRUE(db->Flush().ok());  // empty: no table
   EXPECT_EQ(0u, db->GetStats().num_tables);
   ASSERT_TRUE(db->Put({}, "a", "1").ok());
@@ -77,7 +86,7 @@ TEST(FlushTest, ExplicitFlushAndEmptyFlush) {
 TEST(FlushTest, DeletesHideValuesInOlderLayers) {
   test::TempDir dir;
   {
-    auto db = OpenOrDie(dir.path(), Options{});
+    auto db = OpenOrDie(dir.path(), NoCompaction());
     ASSERT_TRUE(db->Put({}, "a", "in-table-1").ok());
     ASSERT_TRUE(db->Flush().ok());
 
@@ -88,20 +97,20 @@ TEST(FlushTest, DeletesHideValuesInOlderLayers) {
     EXPECT_EQ("NOT_FOUND", Get(db.get(), "a"));
   }
   {
-    auto db = OpenOrDie(dir.path(), Options{});
+    auto db = OpenOrDie(dir.path(), NoCompaction());
     EXPECT_EQ("NOT_FOUND", Get(db.get(), "a"));
     ASSERT_TRUE(db->Put({}, "a", "back").ok());
     EXPECT_EQ("back", Get(db.get(), "a"));
     ASSERT_TRUE(db->Flush().ok());
   }
-  auto db = OpenOrDie(dir.path(), Options{});
+  auto db = OpenOrDie(dir.path(), NoCompaction());
   EXPECT_EQ("back", Get(db.get(), "a"));
   EXPECT_EQ(3u, db->GetStats().num_tables);
 }
 
 TEST(FlushTest, NewestValueWinsAcrossManyFiles) {
   test::TempDir dir;
-  auto db = OpenOrDie(dir.path(), Options{});
+  auto db = OpenOrDie(dir.path(), NoCompaction());
   for (int round = 0; round < 10; ++round) {
     for (int i = 0; i < 100; i += round + 1) {
       ASSERT_TRUE(db->Put({}, K(i), "round" + std::to_string(round)).ok());
@@ -147,7 +156,7 @@ TEST(FlushTest, RandomOpsMatchModelAcrossFlushesAndReopens) {
 TEST(FlushTest, OrphanFilesAreRemovedOnOpen) {
   test::TempDir dir;
   {
-    auto db = OpenOrDie(dir.path(), Options{});
+    auto db = OpenOrDie(dir.path(), NoCompaction());
     ASSERT_TRUE(db->Put({}, "keep", "me").ok());
     ASSERT_TRUE(db->Flush().ok());
     ASSERT_TRUE(db->Put({}, "and", "me too").ok());
@@ -157,7 +166,7 @@ TEST(FlushTest, OrphanFilesAreRemovedOnOpen) {
   { std::ofstream(dir.file("MANIFEST.tmp")) << "half-written manifest"; }
   { std::ofstream(dir.file("notes.txt")) << "not ours"; }
 
-  auto db = OpenOrDie(dir.path(), Options{});
+  auto db = OpenOrDie(dir.path(), NoCompaction());
   EXPECT_EQ("me", Get(db.get(), "keep"));
   EXPECT_EQ("me too", Get(db.get(), "and"));
   EXPECT_FALSE(std::filesystem::exists(dir.file("000999.sst")));
@@ -170,7 +179,7 @@ TEST(FlushTest, OrphanFilesAreRemovedOnOpen) {
 TEST(FlushTest, DamagedManifestOrMissingTableFailsOpen) {
   test::TempDir dir;
   {
-    auto db = OpenOrDie(dir.path(), Options{});
+    auto db = OpenOrDie(dir.path(), NoCompaction());
     ASSERT_TRUE(db->Put({}, "a", "1").ok());
     ASSERT_TRUE(db->Flush().ok());
   }
@@ -178,7 +187,7 @@ TEST(FlushTest, DamagedManifestOrMissingTableFailsOpen) {
   ASSERT_EQ(1u, ssts.size());
   std::filesystem::rename(dir.file(ssts[0]), dir.file("moved-away"));
   std::unique_ptr<DB> db;
-  EXPECT_FALSE(DB::Open(Options{}, dir.path(), &db).ok());
+  EXPECT_FALSE(DB::Open(NoCompaction(), dir.path(), &db).ok());
   std::filesystem::rename(dir.file("moved-away"), dir.file(ssts[0]));
 
   {
@@ -186,23 +195,33 @@ TEST(FlushTest, DamagedManifestOrMissingTableFailsOpen) {
     f.seekp(5);
     f.put('#');
   }
-  Status s = DB::Open(Options{}, dir.path(), &db);
+  Status s = DB::Open(NoCompaction(), dir.path(), &db);
   EXPECT_TRUE(s.IsCorruption()) << s.ToString();
 }
 
 TEST(FlushTest, BloomFiltersSkipFilesForMissingKeys) {
   test::TempDir dir;
   auto db = OpenOrDie(dir.path());
-  for (int i = 0; i < 4000; ++i) ASSERT_TRUE(db->Put({}, K(i), V(i)).ok());
+  // Random insertion order, so every file's key range spans nearly all keys.
+  std::vector<int> order(4000);
+  for (int i = 0; i < 4000; ++i) order[i] = i;
+  std::shuffle(order.begin(), order.end(), std::mt19937(9));
+  for (int i : order) ASSERT_TRUE(db->Put({}, K(i), V(i)).ok());
   ASSERT_TRUE(db->Flush().ok());
   DBStats before = db->GetStats();
   ASSERT_GT(before.num_tables, 5u);
 
-  for (int i = 0; i < 1000; ++i) ASSERT_EQ("NOT_FOUND", Get(db.get(), "missing" + std::to_string(i)));
+  // Missing keys INSIDE every file's key range ("key12~" sorts between
+  // "key12" and "key13"), so files cannot be skipped by range alone and the
+  // Bloom filter has to decide.
+  for (int i = 1000; i < 2000; ++i) ASSERT_EQ("NOT_FOUND", Get(db.get(), K(i) + "~"));
   DBStats after = db->GetStats();
   uint64_t checks = after.bloom_checks - before.bloom_checks;
   uint64_t skips = after.bloom_skips - before.bloom_skips;
-  EXPECT_EQ(1000u * before.num_tables, checks);  // every file asked once per miss
+  // At most one filter check per file per lookup; nearly every file is
+  // asked (a few files' ranges happen to miss a given key).
+  EXPECT_LE(checks, 1000u * before.num_tables);
+  EXPECT_GT(checks, 1000u * before.num_tables * 9 / 10);
   EXPECT_GT(skips, checks * 95 / 100);           // and almost always skipped
 }
 

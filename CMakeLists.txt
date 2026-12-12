@@ -26,17 +26,24 @@ endif()
 
 # ---------------- library ----------------
 add_library(stratakv
+  src/block_cache.cc
   src/bloom.cc
+  src/compaction.cc
   src/crc32c.cc
   src/db.cc
+  src/db_iter.cc
   src/file_util.cc
+  src/iterator.cc
   src/manifest.cc
   src/memtable.cc
   src/status.cc
   src/table.cc
   src/table_builder.cc
+  src/version.cc
   src/wal.cc
 )
+find_package(Threads REQUIRED)
+target_link_libraries(stratakv PUBLIC Threads::Threads)
 target_include_directories(stratakv
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -55,11 +62,14 @@ if(STRATAKV_BUILD_TESTS)
 
   enable_testing()
   add_executable(stratakv_tests
+    tests/block_cache_test.cc
     tests/bloom_test.cc
+    tests/compaction_test.cc
     tests/crash_test.cc
     tests/crc32c_test.cc
     tests/db_test.cc
     tests/flush_test.cc
+    tests/iterator_test.cc
     tests/manifest_test.cc
     tests/skiplist_test.cc
     tests/table_test.cc

@@ -4,6 +4,7 @@
 
 #include <fstream>
 
+#include "crc32c.h"
 #include "file_util.h"
 #include "test_util.h"
 
@@ -15,22 +16,25 @@ TEST(ManifestTest, RoundTrip) {
   st.next_file_number = 42;
   st.last_sequence = 123456789;
   st.log_number = 41;
-  st.tables = {40, 38, 7};
+  st.levels[0] = {40, 38};
+  st.levels[1] = {7, 9};
+  st.levels[3] = {2};
   ManifestState out;
   ASSERT_TRUE(DecodeManifest(EncodeManifest(st), &out).ok());
   EXPECT_EQ(42u, out.next_file_number);
   EXPECT_EQ(123456789u, out.last_sequence);
   EXPECT_EQ(41u, out.log_number);
-  EXPECT_EQ((std::vector<uint64_t>{40, 38, 7}), out.tables);
+  EXPECT_EQ(st.levels, out.levels);
 
-  st.tables.clear();
+  for (auto& l : st.levels) l.clear();
   ASSERT_TRUE(DecodeManifest(EncodeManifest(st), &out).ok());
-  EXPECT_TRUE(out.tables.empty());
+  EXPECT_EQ(0u, out.NumTables());
 }
 
 TEST(ManifestTest, AnyChangedByteIsDetected) {
   ManifestState st;
-  st.tables = {3, 2};
+  st.levels[0] = {3, 2};
+  st.levels[2] = {1};
   std::string text = EncodeManifest(st);
   for (size_t i = 0; i < text.size(); ++i) {
     std::string damaged = text;
@@ -40,6 +44,19 @@ TEST(ManifestTest, AnyChangedByteIsDetected) {
   }
   ManifestState out;
   EXPECT_FALSE(DecodeManifest(text.substr(0, text.size() / 2), &out).ok());
+}
+
+// A Stage 2 database (MANIFEST version 1) must still open: its tables
+// become level 0.
+TEST(ManifestTest, ReadsStageTwoFormat) {
+  std::string body = "stratakv-manifest 1\nnext_file 9\nlast_sequence 55\nlog 8\ntables 7 5 3\n";
+  char crc[32];
+  std::snprintf(crc, sizeof(crc), "crc %08x\n", static_cast<unsigned>(crc32c::Value(body.data(), body.size())));
+  ManifestState out;
+  ASSERT_TRUE(DecodeManifest(body + crc, &out).ok());
+  EXPECT_EQ((std::vector<uint64_t>{7, 5, 3}), out.levels[0]);
+  EXPECT_EQ(8u, out.log_number);
+  EXPECT_EQ(3u, out.NumTables());
 }
 
 TEST(ManifestTest, AtomicWriteReplacesAndLeavesNoTempFile) {

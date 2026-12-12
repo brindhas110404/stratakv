@@ -46,7 +46,9 @@ std::shared_ptr<const Table> BuildTable(const std::string& path, std::vector<Ent
 std::string Lookup(const Table& t, std::string_view key, TableReadStats* stats) {
   Table::LookupResult r;
   std::string v;
-  Status s = t.Get(key, &r, &v, stats);
+  ReadContext ctx;
+  ctx.stats = stats;
+  Status s = t.Get(key, &r, &v, ctx);
   EXPECT_TRUE(s.ok()) << s.ToString();
   if (r == Table::LookupResult::kDeleted) return "DELETED";
   if (r == Table::LookupResult::kNotPresent) return "NOT_PRESENT";
@@ -165,18 +167,41 @@ void FlipByteAt(const std::string& path, std::streamoff offset) {
 TEST(TableTest, CorruptDataBlockIsDetected) {
   test::TempDir dir;
   std::vector<Entry> entries;
-  for (int i = 0; i < 100; ++i) entries.push_back({K(i), static_cast<SequenceNumber>(i + 1), ValueType::kValue, "some value"});
+  for (int i = 0; i < 200; ++i) entries.push_back({K(i), static_cast<SequenceNumber>(i + 1), ValueType::kValue, "some value " + std::to_string(i)});
   TableOptions opts;
   opts.bloom_bits_per_key = 0;
+  opts.block_size = 256;  // many small blocks
   BuildTable(dir.file("t.sst"), entries, opts);
-  FlipByteAt(dir.file("t.sst"), 10);  // inside the first data block
+  FlipByteAt(dir.file("t.sst"), 1500);  // inside a data block in the middle
 
   std::shared_ptr<const Table> t;
-  ASSERT_TRUE(Table::Open(dir.file("t.sst"), 1, &t).ok());  // index is intact
-  Table::LookupResult r;
-  std::string v;
-  TableReadStats stats;
-  EXPECT_TRUE(t->Get(K(0), &r, &v, &stats).IsCorruption());
+  ASSERT_TRUE(Table::Open(dir.file("t.sst"), 1, &t).ok());  // index and first block intact
+  int corrupt = 0;
+  for (int i = 0; i < 200; ++i) {
+    Table::LookupResult r;
+    std::string v;
+    Status s = t->Get(K(i), &r, &v, ReadContext{});
+    if (s.IsCorruption()) {
+      ++corrupt;
+    } else {
+      ASSERT_TRUE(s.ok());
+      ASSERT_EQ(Table::LookupResult::kFound, r);
+      ASSERT_EQ("some value " + std::to_string(i), v) << "wrong data returned for " << K(i);
+    }
+  }
+  EXPECT_GT(corrupt, 0);
+}
+
+// Damage in the FIRST block is caught already at Open, because Open reads
+// it to learn the file's smallest key.
+TEST(TableTest, CorruptFirstBlockFailsOpen) {
+  test::TempDir dir;
+  std::vector<Entry> entries;
+  for (int i = 0; i < 100; ++i) entries.push_back({K(i), static_cast<SequenceNumber>(i + 1), ValueType::kValue, "v"});
+  BuildTable(dir.file("t.sst"), entries);
+  FlipByteAt(dir.file("t.sst"), 10);
+  std::shared_ptr<const Table> t;
+  EXPECT_TRUE(Table::Open(dir.file("t.sst"), 1, &t).IsCorruption());
 }
 
 TEST(TableTest, TruncatedOrForeignFileIsRejected) {

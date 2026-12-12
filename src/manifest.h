@@ -14,12 +14,17 @@
 //
 // Format (plain text, so it is easy to inspect with `cat`):
 //
-//   stratakv-manifest 1
-//   next_file 9
+//   stratakv-manifest 2
+//   next_file 19
 //   last_sequence 120345
-//   log 8
-//   tables 7 5 3          <- newest first
+//   log 18
+//   level 0 17 15         <- level 0: newest first, key ranges may overlap
+//   level 1 9 12 4        <- level 1+: sorted by key, no overlaps
+//   level 2 3
 //   crc 1a2b3c4d          <- CRC-32C of all the lines above
+//
+// Version 1 (Stage 2) had a single "tables" line instead of "level" lines;
+// it is still read, as level 0.
 #pragma once
 
 #include <cstdint>
@@ -30,11 +35,21 @@
 
 namespace stratakv {
 
+// Number of levels in the LSM tree (L0 to L6), as in LevelDB.
+constexpr int kNumLevels = 7;
+
 struct ManifestState {
   uint64_t next_file_number = 1;
   uint64_t last_sequence = 0;
   uint64_t log_number = 0;
-  std::vector<uint64_t> tables;  // newest first
+  // Table file numbers per level. Level 0 newest first.
+  std::vector<std::vector<uint64_t>> levels = std::vector<std::vector<uint64_t>>(kNumLevels);
+
+  size_t NumTables() const {
+    size_t n = 0;
+    for (const auto& l : levels) n += l.size();
+    return n;
+  }
 };
 
 std::string EncodeManifest(const ManifestState& state);

@@ -1,15 +1,15 @@
 # StrataKV build log
 
-How StrataKV was built, one week at a time. Each week records the problem
+How StrataKV was built, one stage at a time. Each stage records the problem
 being solved, the approach, what went wrong along the way, the measured
-result, and what was left open for the next week.
+result, and what was left open for the next stage.
 
 All numbers are single runs on an Apple Silicon MacBook Pro and a 2-core Linux
-cloud VM. See the README for full result tables.
+cloud VM. The README shows the current results; this log keeps each stage's.
 
 ---
 
-## Week 1: Make writes survive a crash
+## Stage 1: Make writes survive a crash
 
 **Problem.** A key-value store has to keep every write it has acknowledged,
 even if the process is killed at the worst possible moment, for example in
@@ -60,9 +60,9 @@ memory use and restart time grow without limit.
 
 ---
 
-## Week 2: Move data from memory to sorted files on disk
+## Stage 2: Move data from memory to sorted files on disk
 
-**Problem.** Week 1 kept all data in RAM and replayed the whole log on every
+**Problem.** Stage 1 kept all data in RAM and replayed the whole log on every
 restart. Data has to move to disk, *without* opening a new window where a
 crash could lose acknowledged writes.
 
@@ -87,7 +87,7 @@ crash could lose acknowledged writes.
 
 **What the measurements showed, and the fixes.**
 - **Without Bloom filters, missing keys are very slow.** Bloom filters were
-  part of the Week 2 plan, and a benchmark with them switched off shows why:
+  part of the Stage 2 plan, and a benchmark with them switched off shows why:
   with 35 table files, looking up a key that is not in the database reads a
   block from *every* file, 35 block reads and only about 2,500 lookups per
   second. **With a Bloom filter per table file** (10 bits per key, measured
@@ -128,4 +128,95 @@ crash could lose acknowledged writes.
 
 ---
 
-## Week 3: (next) Compaction and a block cache
+## Stage 3: Compaction, a block cache, and range scans
+
+**Problem.** Stage 2 left two costs growing without limit. Table files piled
+up forever, so every lookup could have to check every file, and overwritten
+values and deleted keys stayed on disk. And every read from a file went to
+the disk with no caching. There was also no way to read keys in order.
+
+**Approach.**
+- **Leveled compaction** (the LevelDB design) in a **background thread**.
+  Files live in levels L0 to L6. Level 0 holds flushed files whose key ranges
+  may overlap; from L1 down, each level is sorted with no overlaps and is about
+  10x bigger than the one above. When level 0 has 4 files, or a deeper level
+  is over its size target, the thread merges files into the next level,
+  keeping only the newest version of each key and dropping deletion markers
+  once nothing deeper could need them. The result is committed to the
+  MANIFEST the same crash-safe way as a flush.
+- **Write stalls:** if level 0 reaches 12 files, writes wait for compaction
+  instead of letting reads get slower and slower.
+- **A faster read path:** level-0 files newest first, then a binary search for
+  the one file per deeper level whose key range covers the key.
+- **An LRU block cache** (16 shards, each with its own lock) in front of every
+  table read. Compaction reads skip the cache so one big merge cannot evict
+  the blocks that lookups reuse.
+- **Iterators and range scans** with snapshot isolation: a merging iterator
+  over the memtable, the level-0 files and one stream per level, plus a layer
+  that hides old versions, deleted keys, and writes newer than the snapshot.
+
+**Subtle points handled in the design.**
+- **Level 0 takes all its files at once.** L0 files overlap, so compacting
+  only some of them could leave an older version of a key above a newer one.
+- **Overlap uses the combined key range.** Two L0 inputs `[a..c]` and `[x..z]`
+  must also pull in a level-1 file `[m..n]` sitting in the gap between them,
+  or the merged output `[a..z]` would overlap it.
+- **Files can be deleted while being read.** An open iterator keeps the old
+  version alive; compaction deletes the files on disk, and the iterator keeps
+  reading through its open file descriptors (allowed on POSIX).
+
+**What went wrong, and the fixes.**
+- **A lock found in review.** The first version of `NewIterator()` took the
+  writer lock to read a consistent (version, sequence number) pair, so a range
+  scan could get stuck behind a write that was stalled waiting for compaction.
+  Fix: make the sequence number atomic and read it *before* the version. A
+  write publishes its number only after its data is in the memtable, and a
+  flush only moves data from the memtable into files, so every write up to
+  that number is guaranteed to be in the version read next. No lock needed.
+- **Two Stage 2 tests broke because the engine got better.** A Bloom filter
+  test looked up keys like `missing123`, which sort after every real key, so
+  the new key-range check skipped every file *before* asking the Bloom filter.
+  Fixed by probing keys inside the files' ranges, and inserting in random
+  order so every file spans the whole range (the range check alone still
+  skipped 648 of 30,000 checks, which the test now allows). A corruption test
+  damaged the first block of a file, which `Table::Open` now reads to learn
+  the file's smallest key, so the damage was caught earlier, at Open. Split
+  into two tests: one for a damaged middle block, one for a damaged first block.
+
+**How it was tested.**
+- The crash test now also runs compactions constantly (tiny level sizes), so
+  kills land in the middle of merges and MANIFEST updates as well.
+- A checker reads the MANIFEST and opens every table to verify the level
+  invariants on disk: in each level from L1 down, files sorted with no
+  overlapping key ranges, and no table file left behind that the MANIFEST does
+  not list.
+- Range scans and seeks compared with `std::map`; snapshot isolation while
+  writes, flushes and compactions delete the iterator's own files; closing the
+  database in the middle of a compaction; a Stage 2 database (everything in
+  level 0) compacted when opened with Stage 3 code.
+- All concurrency tests repeated 5 times under ThreadSanitizer: no races.
+
+**Result** (Linux VM, same 200,000 keys, about 26 MB, written in random order):
+
+| | Stage 2 layout (35 overlapping L0 files) | After Stage 3 |
+|---|---|---|
+| Files | 35 | 13 |
+| Read an existing key | 73 K/s | 92 K/s; **621 K/s** with a 64 MB cache (8.5x) |
+| Read a missing key | 204 K/s | **3.8 M/s** (18x) |
+| Range scan | 213 K entries/s | 1.8 M/s; **5.5 M/s** with the cache (26x) |
+
+- Write amplification on random overwrites: **3.6x** (bytes written to disk
+  per byte of user data).
+- 68 tests pass, clean under both sanitizers. Crash test: 200 of 200 rounds
+  recovered, **302,668** acknowledged writes verified, **0 lost**, with 797 of
+  801 files compacted below level 0.
+
+**Still open.**
+- How does this compare with the real thing? Next: benchmark against LevelDB
+  on the same machine.
+- Where does the time go? Next: profile a hot path. The table-driven CRC-32C
+  (one byte at a time) is a likely target: CPUs have a CRC instruction.
+
+---
+
+## Stage 4: (next) LevelDB comparison and profiling

@@ -1,23 +1,25 @@
 # StrataKV
 
-A persistent key-value storage engine in C++20, built step by step as a
-log-structured merge tree (LSM tree), the design behind Google's LevelDB and
-Meta's RocksDB. The name comes from the layers (strata) an LSM tree keeps its
-data in: memory first, then sorted files on disk.
+A persistent key-value storage engine in C++20, built as a log-structured
+merge tree (LSM tree), the design behind Google's LevelDB and Meta's RocksDB.
+The name comes from the layers (strata) an LSM tree keeps its data in: memory
+first, then levels of sorted files on disk.
 
-**Status: Week 2 of 4 done.**
-- **Week 1:** every write goes to a checksummed write-ahead log before it is
-  acknowledged, then into a concurrent in-memory skip list.
-- **Week 2:** when memory fills up, it is written out as an immutable sorted
-  file (SSTable) with a Bloom filter. A MANIFEST, updated atomically, records
-  which files are live. Reads check memory, then files from newest to oldest.
-
-How it was built, week by week, including what went wrong and how it was
-fixed: **[docs/BUILD_LOG.md](docs/BUILD_LOG.md)**.
+**Status: Stage 3 of 4 done.**
+- Crash-safe **write-ahead log** with checksums; concurrent in-memory **skip list**.
+- Memory flushed to immutable sorted files (**SSTables**) with **Bloom filters**,
+  tracked by an atomically updated **MANIFEST**.
+- **Leveled compaction** in a background thread: files are merged down
+  through levels L0 to L6, keeping only the newest version of each key and
+  dropping deletions. Writes stall if compaction falls behind.
+- An **LRU block cache** and **range scans** with snapshot isolation.
 
 Every acknowledged write survives the process being killed with `kill -9`,
-including in the middle of writing a table file. The test suite checks this
+including in the middle of a flush or a compaction. The test suite checks this
 with hundreds of real crashes.
+
+How it was built, stage by stage, including what went wrong and how it was
+fixed: **[docs/BUILD_LOG.md](docs/BUILD_LOG.md)**.
 
 ## Quick start
 
@@ -34,83 +36,113 @@ GoogleTest and Google Benchmark are downloaded automatically by CMake.
 ```cpp
 #include "stratakv/db.h"
 
-stratakv::Options options;                 // write_buffer_size, block_size, bloom_bits_per_key
+stratakv::Options options;                 // see db.h for every knob
 std::unique_ptr<stratakv::DB> db;
 stratakv::Status s = stratakv::DB::Open(options, "/tmp/mydb", &db);
+
 s = db->Put(stratakv::WriteOptions{}, "user:42", "hello");
 std::string value;
 s = db->Get("user:42", &value);          // OK, value == "hello"
 s = db->Delete(stratakv::WriteOptions{}, "user:42");
-s = db->Get("user:42", &value);          // NotFound
+
+// Range scan: every key from "user:100" onwards, in order.
+auto it = db->NewIterator();
+for (it->Seek("user:100"); it->Valid(); it->Next()) {
+  // it->key(), it->value()
+}
 ```
 
 ## Architecture
 
 ```
-            Put / Delete                                   Get
-                 |                                          |
-                 v                                          v
-   1. append to the log (CRC-checked)          +------------------------+
-                 |                             |  memtable (newest)     |  skip list in memory
-                 v                             +------------------------+
-   2. insert into the memtable                              | not found
-                 |                                          v
-   memtable full? (write_buffer_size)          +------------------------+
-                 | yes                          |  000012.sst            |  newest file
-                 v                             |  000009.sst            |  Bloom filter first,
-   3. flush: write it out as a sorted file     |  000006.sst  ...       |  then 1 block read
-      (SSTable), switch to a new log           +------------------------+
+   Put / Delete                                Get / NewIterator
+        |                                             |
+        v                                             v
+  1. write-ahead log (CRC-checked)        +--------------------------+
+        |                                 | memtable (skip list)     |  newest
+        v                                 +--------------------------+
+  2. memtable                             | L0: [f41] [f40] [f38]    |  flushed files,
+        |  full?                          |     ranges may overlap   |  newest first
+        v                                 +--------------------------+
+  3. flush to a level-0 file              | L1: [a..f][g..p][q..z]   |  sorted, no overlap,
+                                          +--------------------------+  ~10 MB
+     background thread:                   | L2: [..][..][..][..][..] |  ~100 MB
+  4. compact L0 -> L1 -> L2 -> ...        | ...                      |  each level ~10x
+                                          +--------------------------+
+         block cache (LRU) in front of every file read
 ```
 
-A database directory looks like this:
+For any key, data in a lower-numbered level is always newer than data in a
+deeper one. So a lookup checks the memtable, then the level-0 files newest
+first, then **at most one file per deeper level**, found by binary search on key
+ranges. The first version it finds is the answer.
+
+A database directory:
 
 ```
-MANIFEST      which .sst files are live and which .log is current (plain text)
+MANIFEST      which .sst files are in which level, and which .log is current (plain text)
 000013.log    the current write-ahead log
-000012.sst    sorted table files, newest has the highest number
-000009.sst
+000012.sst    sorted table files
 LOCK          stops a second process from opening the same directory
 ```
 
-### The write path
+### Writes
 
-1. Take the writer lock and assign the next **sequence number**.
+1. Take the writer lock; assign the next **sequence number**.
 2. Append a checksummed record to the **write-ahead log** (optionally fsync).
-3. Only after the log write succeeds, insert into the **memtable**.
+3. Insert into the **memtable**, then publish the new sequence number.
 4. Return OK. This is the acknowledgement.
 
 If the memtable has reached `write_buffer_size`, the write first **flushes** it.
+If level 0 has piled up to `l0_stop_writes_trigger` files, the write first
+**waits for compaction** (a write stall), rather than letting every read check
+ever more files.
 
 ### A flush, and why it is crash safe
 
-1. Write the memtable to a new **table file** in sorted order, and fsync it.
+1. Write the memtable to a new level-0 **table file** in sorted order; fsync it.
 2. Create a new, empty **log** file.
 3. **Commit:** atomically replace the MANIFEST (write `MANIFEST.tmp`, fsync,
-   rename over `MANIFEST`, fsync the directory). It now lists the new table
-   and the new log.
+   rename, fsync the directory). It now lists the new table and the new log.
 4. Point writers at the new log and readers at the new file list.
 5. Delete the old log.
 
-Crash before step 3: the old MANIFEST still names the old log, which holds
-every write. Recovery replays it, and the half-made table is deleted as an
-orphan. Crash after step 3: the data is in the table, and recovery starts from
-the new empty log. There is no moment where an acknowledged write exists only
-in memory.
+A crash before step 3 leaves the old MANIFEST, whose log still holds every
+write; the half-made table is deleted as an orphan on the next open. A crash
+after step 3 finds the data in the table.
 
-### The read path
+### Compaction
 
-1. Look in the memtable.
-2. Then in each table file, **newest first**. Every entry in a newer file was
-   written after every entry in an older one, so the first version found is
-   the current one. A deletion marker (tombstone) means NotFound.
-3. Per file: ask the **Bloom filter**. If it says "not here", skip the file
-   with no disk read. Otherwise, binary-search the in-memory **index** for the
-   one data block that could hold the key, read that block and scan it.
+A background thread repeatedly picks the level that most needs work:
+- **Level 0** when it has `l0_compaction_trigger` (4) or more files. It takes
+  *all* of them, because their key ranges overlap: taking only some could leave
+  an older version of a key above a newer one.
+- **Level L >= 1** when it holds more bytes than its target (10 MB for L1,
+  then 10x per level). It takes one file, rotating through the key space.
 
-Readers take no lock while searching. They grab a reference-counted snapshot
-(a "version": memtable + list of files) and use it. A flush builds a *new*
-version and swaps the pointer, so in-progress reads finish on the old one,
-which is freed when its last reader is done.
+It adds every file of the next level whose key range overlaps the inputs'
+**combined** range, merges them in sorted order and writes new files to the
+next level, cut at about `target_file_size` (2 MB). While merging:
+- for each key only the **newest version** is kept;
+- a **deletion marker** is dropped once no deeper level could still hold an
+  older value it needs to hide.
+
+Then it commits the swap of inputs for outputs to the MANIFEST and deletes
+the inputs. The same commit-point rule as a flush makes it crash safe.
+
+### Reads, the block cache, and iterators
+
+- **Get:** memtable, then level-0 files whose key range covers the key, then one
+  file per deeper level. Per file: **Bloom filter** first, then the in-memory
+  **index** to find the one block, then the **block cache**, then the disk.
+- **Block cache:** recently read blocks, already checksum-verified, kept in
+  memory with LRU eviction (16 shards, each with its own lock). Compaction reads
+  do not fill the cache, so a big merge cannot push out the blocks lookups reuse.
+- **NewIterator:** merges the memtable, every level-0 file and one concatenated
+  stream per deeper level, then hides old versions and deleted keys. It sees a
+  **snapshot**: only writes with a sequence number up to the one current at
+  creation. It keeps its memtable and files alive, so compaction can delete
+  those files on disk while the iterator keeps reading them.
 
 ### Table file (SSTable) format
 
@@ -137,34 +169,35 @@ by user key and then newest first.
 | Decision | Why |
 |---|---|
 | **Log before memory** | A write is only acknowledged once it is in the log, so a crash can never lose an acknowledged write. |
-| **CRC-32C on every log record and every table block** | Tells complete, intact data from torn or damaged data. Same checksum as LevelDB and RocksDB. |
-| **Torn log tail is cut off on recovery** | Otherwise new records would be appended after garbage and be unreadable at the next recovery. |
-| **Deletes are tombstones**, not removals | An older value may sit in an older file. The newer tombstone is what hides it. |
-| **Table files are immutable** | Written once, never edited, so readers need no locks and a crash can never leave a file half-changed. |
-| **MANIFEST rewritten atomically (temp file + rename)** | Rename is atomic, so after a crash the MANIFEST is entirely old or entirely new. Plain text, so you can `cat` it. It has its own checksum line. |
-| **Unlisted files are deleted on open** | A file the MANIFEST does not name is a leftover from a crashed flush. Unknown file names are left alone. |
-| **One Bloom filter per table, 10 bits per key** | About a 1% false-positive rate (measured: 0.82%). Missing keys skip almost every file without touching the disk. |
-| **Index kept in memory, one block read per lookup** | Each file costs at most one disk read for a lookup, and zero if the Bloom filter rules it out. |
-| **Flush happens before a write, not after** | If a flush fails, the error is returned for a write that has *not* happened, so a reported failure never hides a durable write. |
-| **Reference-counted versions** | Lock-free reads that stay correct while a flush swaps the file list. Checked with ThreadSanitizer. |
+| **CRC-32C on every log record and every table block** | Tells intact data from torn or damaged data. Same checksum as LevelDB and RocksDB. |
+| **Deletes are tombstones**, not removals | An older value may sit in a deeper level; the newer tombstone hides it until compaction can drop both. |
+| **Table files are immutable** | Written once, never edited: readers need no locks, and a crash can never leave a file half-changed. |
+| **MANIFEST rewritten atomically (temp file + rename)** | Rename is atomic, so after a crash the MANIFEST is entirely old or entirely new. Plain text with its own checksum line, so you can `cat` it. |
+| **Leveled compaction (LevelDB-style)** rather than size-tiered | Keeps one file per level per lookup and little wasted space (measured: 3.6x write amplification on random overwrites). Tiered compaction writes less but reads and stores more. |
+| **Level 0 compacts all its files at once; overlap uses the combined range** | L0 files overlap each other, and gaps between them can hide a level-1 file that must also be merged, or the output would overlap it. |
+| **One background compaction thread** | Simple and deterministic. Flushes stay on the writer's thread; slow work (merging, writing files) never holds a lock. |
+| **Write stalls at 12 level-0 files** | Back-pressure: without it, a fast writer would make reads slower and slower. |
+| **Reference-counted versions** | Readers grab a snapshot pointer and read with no lock, while flushes and compactions swap in new versions. Checked with ThreadSanitizer. |
+| **Iterator snapshot = sequence number read *before* the version** | A write publishes its sequence number only after it is in the memtable, so every write up to that number is in the version read next. No lock needed, so a scan never waits behind a stalled writer. |
+| **Sharded LRU block cache; compaction does not fill it** | 16 locks instead of one for concurrent readers; one big merge cannot evict the working set. |
+| **Bloom filter + key range check per file** | Missing keys skip almost every file without any disk read (measured 0.82% false positives at 10 bits per key). |
 | **`sync` is a per-write option** | `sync=false` survives a process crash; `sync=true` also survives power loss. On macOS it uses `F_FULLFSYNC`, because plain `fsync` there does not flush the drive's cache. |
-| **A `LOCK` file with `flock`** | Two processes writing one database would corrupt it, so a second `Open` of the same directory fails. |
-| **A failed write or flush stops all further writes** | After a partial write, carrying on could hide later data from recovery. The DB returns the error until it is reopened. |
+| **Any write, flush or compaction error stops further writes** | After a partial write, carrying on could hide later data from recovery. The DB returns the error until it is reopened. |
 
 ## Testing
 
-47 tests in 9 suites, all also run under **AddressSanitizer + UndefinedBehaviorSanitizer** and
+68 tests in 15 suites, all also run under **AddressSanitizer + UndefinedBehaviorSanitizer** and
 **ThreadSanitizer** in CI on Linux and macOS.
 
 | Test suite | What it checks |
 |---|---|
-| `crash_test` | Forks a writer with a tiny 16 KB write buffer (a flush every ~100 writes), kills it with `SIGKILL` at a random moment, reopens, and checks every acknowledged write. Kills land mid-write *and* mid-flush. |
-| `flush_test` | Data spread over memory and many files; deletes hiding values in older files; newest value winning across 10 files; random operations against `std::map` with tiny buffers and reopens; orphan cleanup; damaged MANIFEST and missing tables fail Open; Bloom skip rate; concurrent readers during flushes. |
-| `table_test` | Thousands of keys over many blocks; versions and tombstones; Bloom vs no-Bloom block reads; flipped bytes in a data block; truncated and foreign files. |
-| `bloom_test` | No false negatives, ever; false-positive rate under 2% at 10 bits per key; more bits means fewer false positives. |
-| `manifest_test` | Round trip; **every** single-byte change is detected; atomic replace leaves no temp file; file-name parsing. |
-| `wal_test` | Torn tail at every possible cut point, flipped bytes, garbage tails. |
-| `db_test`, `skiplist_test`, `crc32c_test` | Week 1 basics, concurrency and known answers. |
+| `crash_test` | Forks a writer with tiny buffers and level sizes, so flushes **and** background compactions run constantly; kills it with `SIGKILL` at a random moment; reopens; checks every acknowledged write. Repeated for many rounds on the same database. |
+| `compaction_test` | Data moves to deeper levels and survives reopen; **level invariants** checked on disk (files in L1+ sorted and non-overlapping, no leaked files); overwrites and deletes reclaim space; random operations against `std::map`; a Stage 2 database (all level 0) gets compacted; concurrent readers during compactions; closing mid-compaction. |
+| `iterator_test` | Merging iterator order; scans and seeks match `std::map` with data spread over memtable, L0 and deeper levels; **snapshot isolation** while writes, flushes and compactions (deleting the iterator's own files) happen. |
+| `block_cache_test` | Hits and misses, capacity, LRU keeps a hot block, evicted blocks stay valid for their reader, repeated DB reads never touch the disk. |
+| `flush_test` | Stage 2 behaviour with compaction turned off: data across memory and files, deletes hiding older values, orphan cleanup, damaged MANIFEST or missing table fails Open, Bloom skip rate, concurrent readers during flushes. |
+| `table_test` | Many blocks; versions and tombstones; Bloom vs no Bloom; damaged blocks detected (first block already at Open); truncated and foreign files. |
+| `bloom_test`, `manifest_test`, `wal_test`, `db_test`, `skiplist_test`, `crc32c_test` | No false negatives; every changed MANIFEST byte detected; Stage 2 MANIFEST still readable; torn log tails at every cut point; basics and concurrency. |
 
 ```bash
 # ThreadSanitizer build
@@ -177,71 +210,70 @@ STRATAKV_CRASH_ROUNDS=500 ./build/stratakv_tests --gtest_filter='Crash*'
 
 ## Results
 
-Measured on an Apple Silicon MacBook Pro (8 cores, macOS, Apple Clang 17) and
-a 2-core Linux cloud VM (GCC 13). Single runs, not tuned; numbers vary between
-machines and with whatever else is running.
+Measured on a 2-core Linux cloud VM (GCC 13), single runs. Numbers vary a lot
+between machines; earlier stages' numbers, including a MacBook Pro, are in the
+[build log](docs/BUILD_LOG.md).
 
-| Check | MacBook Pro | Linux VM |
-|---|---|---|
-| Tests | 47 / 47 pass | 47 / 47 pass, also clean under ASan+UBSan and TSan |
-| Crash test | 30 / 30 `kill -9` rounds recovered, 0 lost | 200 / 200 rounds recovered, **488,187** acknowledged writes verified, **0 lost**, 3,960 table files flushed along the way |
-| Bloom filter, 10 bits per key | 0.82% false-positive rate | 0.82% false-positive rate |
+| Check | Result |
+|---|---|
+| Tests | 68 / 68 pass, also clean under ASan+UBSan and TSan (concurrency tests repeated 5 times under TSan) |
+| Crash test, 200 rounds, with compaction | 200 / 200 `kill -9` rounds recovered, **302,668** acknowledged writes verified, **0 lost**; 797 of 801 files had been compacted below level 0 |
 
-**Bloom filters.** 200,000 keys written in random order with a 1 MB write
-buffer, giving 35 table files with overlapping key ranges:
+**What compaction and the block cache change.** The same 200,000 keys (about
+26 MB, written in random order), read in four layouts:
 
-| Lookup | Without Bloom | With Bloom (10 bits/key) | Speedup |
-|---|---|---|---|
-| Key exists (Mac) | 4.7 K ops/s, 18.4 blocks read per lookup | **71 K ops/s**, 1.1 blocks | **~15x** |
-| Key missing (Mac) | 2.5 K ops/s, 35 blocks read per lookup | **208 K ops/s**, 0.28 blocks | **~84x** |
-| Key exists (Linux) | 5.1 K ops/s | 77 K ops/s | ~15x |
-| Key missing (Linux) | 2.7 K ops/s | 218 K ops/s | ~80x |
+| Layout | Files | Read existing key | Read missing key | Range scan (entries/s) |
+|---|---|---|---|---|
+| Stage 2: level 0 only, no cache | 35, all overlapping | 73 K/s | 204 K/s | 213 K/s |
+| Compacted into levels, no cache | 13 | 92 K/s | **3.8 M/s** (18x) | 1.8 M/s (8x) |
+| Levels + 8 MB cache (default, data does not fit) | 13 | 113 K/s | | |
+| Levels + 64 MB cache (all data fits) | 13 | **621 K/s** (8.5x) | | **5.5 M/s** (26x) |
 
-**Other benchmarks** (16 B keys, 100 B values, default 4 MB write buffer):
+**Write amplification.** Writing 200,000 random keys (100,000 distinct,
+22 MB of user data) with compaction on: **3.6 bytes written to disk per byte
+of user data**, 12 MB live on disk at the end.
 
-| Benchmark | MacBook Pro | Linux VM |
-|---|---|---|
-| Sequential writes | ~331 K ops/s | ~668 K ops/s |
-| Random writes | ~312 K ops/s | ~444 K ops/s |
-| Writes with `sync=true` | ~250 ops/s | ~10 K ops/s |
-| Random reads, 100 K keys (mostly from table files) | ~90 K ops/s | ~96 K ops/s |
-| Random reads, 1 M keys | ~67 K ops/s | ~60 K ops/s |
-| Reads of missing keys | ~3.3 M ops/s | ~3.0 M ops/s |
+**Other benchmarks** (16 B keys, 100 B values, default options):
 
-Synced writes are slow on the Mac on purpose: plain `fsync` on macOS does not
-force the drive to flush its own cache, so StrataKV uses `F_FULLFSYNC`, which
-waits until the data is really on stable storage (about 4 ms per write).
-
-**Known costs, on purpose for now.** Every table read is a `pread` system call
-plus a CRC over a 4 KB block, with no caching, which is why reads from files
-are much slower than reads from memory (Week 1: about 1 to 2 M ops/s). Table
-files also pile up without limit. Weeks 3 and 4 address exactly these.
+| Benchmark | Throughput |
+|---|---|
+| Sequential writes | ~664 K ops/s |
+| Random writes | ~511 K ops/s |
+| Writes with `sync=true` | ~11 K ops/s (disk bound) |
+| Random reads, 100 K keys | ~233 K ops/s |
+| Random reads, 1 M keys | ~78 K ops/s |
+| Reads of missing keys | ~5.6 M ops/s |
 
 ## Project layout
 
 ```
-include/stratakv/   public API: db.h, status.h
+include/stratakv/   public API: db.h (DB, Options, Iterator, DBStats), status.h
 src/
-  db.cc             DB: open, recovery, write path, flush, read path
+  db.cc             DB: open/recovery, write path, flush, background compaction thread, stalls
+  version.*         a consistent view: memtable + files per level; lookups, overlaps, scores
+  compaction.*      picking compaction inputs; the merge that writes the next level
+  db_iter.*         user-facing iterator: snapshot, newest version, hides deletions
+  iterator.*        internal iterator interface and the merging iterator
+  block_cache.*     sharded LRU cache of table blocks
+  table_format.h    SSTable layout: blocks, footer, checksums
+  table_builder.*   writes a table file
+  table.*           reads a table file: lookups and iteration
+  bloom.*           Bloom filter
+  manifest.*        MANIFEST encoding (levels), atomic replace, file names
   memtable.*        versioned entries on top of the skip list
   skiplist.h        concurrent skip list (one writer, lock-free readers)
   wal.*             write-ahead log writer and reader
-  table_format.h    SSTable layout: blocks, footer, checksums
-  table_builder.*   writes a table file
-  table.*           reads a table file (index + Bloom filter in memory)
-  bloom.*           Bloom filter
-  manifest.*        MANIFEST encoding, atomic replace, file names
   internal_key.h    user key + sequence number + type, and their order
   file_util.*       POSIX file helpers: fsync, atomic write, pread
-  crc32c.*          CRC-32C checksum
-  coding.h          little-endian encoding helpers
+  crc32c.*, coding.h
 tests/              GoogleTest suites, including the crash test
 bench/              Google Benchmark suite
+docs/BUILD_LOG.md   stage-by-stage build log
 ```
 
 ## Roadmap
 
-- [x] **Week 1:** skip list memtable, write-ahead log with checksums, crash recovery, Put/Get/Delete, crash test, sanitizers, CI
-- [x] **Week 2:** flush memtables to SSTable files with a block index and Bloom filters; read path across memory and files; atomic MANIFEST; log rotation; orphan cleanup; crash test through flushes
-- [ ] **Week 3:** background compaction (merge files into levels, drop old versions and tombstones); block cache with LRU eviction; iterators and range scans
-- [ ] **Week 4:** benchmarks against LevelDB on the same machine; profile and speed up one hot path (for example hardware CRC); design write-up
+- [x] **Stage 1:** skip list memtable, write-ahead log with checksums, crash recovery, Put/Get/Delete, crash test, sanitizers, CI
+- [x] **Stage 2:** flush memtables to SSTable files with a block index and Bloom filters; atomic MANIFEST; log rotation; orphan cleanup
+- [x] **Stage 3:** leveled compaction in a background thread with write stalls; LRU block cache; iterators and range scans with snapshot isolation
+- [ ] **Stage 4:** benchmarks against LevelDB on the same machine; profile and speed up one hot path (for example hardware CRC); design write-up

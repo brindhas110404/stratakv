@@ -91,8 +91,8 @@ Status ReadWal(const std::string& path,
     return ErrnoStatus("open " + path, errno);
   }
 
-  // Week 1 keeps it simple and reads the whole log into memory. The log is
-  // bounded once Week 2 starts flushing the memtable and rotating logs.
+  // Stage 1 keeps it simple and reads the whole log into memory. The log is
+  // bounded once Stage 2 starts flushing the memtable and rotating logs.
   std::string data;
   char buf[1 << 16];
   while (true) {

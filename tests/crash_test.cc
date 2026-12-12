@@ -14,9 +14,10 @@
 // never acknowledged), but nothing acknowledged may be missing.
 //
 // The child uses a tiny write buffer (16 KB), so the memtable is flushed to a
-// table file every hundred or so writes. Kills therefore also land in the
-// middle of flushes: while a table file is half written, between writing it
-// and updating the MANIFEST, and so on.
+// table file every hundred or so writes, and tiny level sizes, so the
+// background thread compacts all the time. Kills therefore also land in the
+// middle of flushes and compactions: while a file is half written, between
+// writing files and updating the MANIFEST, and so on.
 //
 // Set STRATAKV_CRASH_ROUNDS to run more rounds (default 30).
 #include <fcntl.h>
@@ -45,10 +46,16 @@ std::string ValueFor(uint64_t i) {
   return "value-" + std::to_string(i) + "-" + std::string(i % 97, static_cast<char>('a' + i % 26));
 }
 
+// Tiny sizes so that flushes AND compactions (in the background thread)
+// happen constantly, and kills land in the middle of both.
 Options CrashOptions() {
   Options o;
   o.write_buffer_size = 16 * 1024;
   o.block_size = 1024;
+  o.l0_compaction_trigger = 4;
+  o.l0_stop_writes_trigger = 12;
+  o.target_file_size = 32 * 1024;
+  o.max_bytes_for_level_base = 128 * 1024;
   return o;
 }
 
@@ -145,13 +152,20 @@ TEST(CrashTest, AcknowledgedWritesSurviveKill9) {
   ASSERT_TRUE(DB::Open(CrashOptions(), dir.path(), &db).ok());
   const uint64_t tables = db->GetStats().num_tables;
   EXPECT_GT(tables, 0u) << "the crash test should have exercised flushes";
+  // Data must have reached level 1 or deeper: compactions really ran.
+  uint64_t deeper = 0;
+  for (size_t level = 1; level < db->GetStats().files_per_level.size(); ++level) {
+    deeper += db->GetStats().files_per_level[level];
+  }
+  EXPECT_GT(deeper, 0u) << "the crash test should have exercised compactions";
 
   RecordProperty("rounds", rounds);
   RecordProperty("acknowledged_writes_verified", static_cast<int>(total_verified));
   std::printf("[ crash    ] %d/%d kill -9 rounds recovered, %llu acknowledged writes verified, "
-              "%d rounds ended without the in-flight write, %llu table files at the end\n",
+              "%d rounds ended without the in-flight write, %llu table files at the end "
+              "(%llu below level 0)\n",
               rounds, rounds, static_cast<unsigned long long>(total_verified), rounds_without_inflight,
-              static_cast<unsigned long long>(tables));
+              static_cast<unsigned long long>(tables), static_cast<unsigned long long>(deeper));
 }
 
 }  // namespace

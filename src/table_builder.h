@@ -30,6 +30,10 @@ class TableBuilder {
 
   uint64_t NumEntries() const { return num_entries_; }
 
+  // Bytes written so far plus the block being built: used by compaction to
+  // decide when to start a new output file.
+  uint64_t EstimatedSize() const { return file_->size() + data_block_.size(); }
+
  private:
   void FlushDataBlock();
   Status WriteBlock(std::string* block, BlockHandle* handle);
