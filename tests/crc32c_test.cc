@@ -4,7 +4,7 @@
 
 #include <string>
 
-namespace emberkv {
+namespace stratakv {
 
 // Known answers from RFC 3720 (iSCSI), which defines CRC-32C.
 TEST(Crc32cTest, StandardResults) {
@@ -28,4 +28,4 @@ TEST(Crc32cTest, ExtendMatchesOneShot) {
   EXPECT_EQ(one_shot, split);
 }
 
-}  // namespace emberkv
+}  // namespace stratakv

@@ -10,7 +10,7 @@
 
 #include "memtable.h"
 
-namespace emberkv {
+namespace stratakv {
 namespace {
 
 struct IntCmp {
@@ -125,4 +125,4 @@ TEST(MemTableTest, NewestVersionWinsAndTombstonesHide) {
 }
 
 }  // namespace
-}  // namespace emberkv
+}  // namespace stratakv

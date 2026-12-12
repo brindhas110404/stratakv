@@ -20,7 +20,7 @@
 
 #include "skiplist.h"
 
-namespace emberkv {
+namespace stratakv {
 
 using SequenceNumber = uint64_t;
 constexpr SequenceNumber kMaxSequenceNumber = UINT64_MAX;
@@ -73,4 +73,4 @@ class MemTable {
   std::atomic<size_t> memory_usage_{0};
 };
 
-}  // namespace emberkv
+}  // namespace stratakv

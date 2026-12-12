@@ -1,4 +1,4 @@
-// EmberKV public API.
+// StrataKV public API.
 //
 // A DB is a persistent, ordered map from byte-string keys to byte-string
 // values, stored in one directory.
@@ -13,9 +13,9 @@
 #include <string>
 #include <string_view>
 
-#include "emberkv/status.h"
+#include "stratakv/status.h"
 
-namespace emberkv {
+namespace stratakv {
 
 struct Options {
   // Create the database directory if it does not exist.
@@ -57,4 +57,4 @@ class DB {
   virtual Status Get(std::string_view key, std::string* value) = 0;
 };
 
-}  // namespace emberkv
+}  // namespace stratakv

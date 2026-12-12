@@ -1,4 +1,4 @@
-#include "emberkv/db.h"
+#include "stratakv/db.h"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -13,7 +13,7 @@
 #include "memtable.h"
 #include "wal.h"
 
-namespace emberkv {
+namespace stratakv {
 namespace {
 
 constexpr char kWalFileName[] = "wal.log";
@@ -191,4 +191,4 @@ Status DB::Open(const Options& options, const std::string& path, std::unique_ptr
   return Status::OK();
 }
 
-}  // namespace emberkv
+}  // namespace stratakv

@@ -20,13 +20,13 @@ jobs:
         run: >
           cmake -S . -B build
           -DCMAKE_BUILD_TYPE=${{ matrix.sanitizer && 'Debug' || 'RelWithDebInfo' }}
-          -DEMBERKV_SANITIZER=${{ matrix.sanitizer }}
-          -DEMBERKV_BUILD_BENCH=${{ matrix.sanitizer && 'OFF' || 'ON' }}
+          -DSTRATAKV_SANITIZER=${{ matrix.sanitizer }}
+          -DSTRATAKV_BUILD_BENCH=${{ matrix.sanitizer && 'OFF' || 'ON' }}
 
       - name: Build
         run: cmake --build build -j 3
 
       - name: Test
         env:
-          EMBERKV_CRASH_ROUNDS: 50
-        run: ./build/emberkv_tests
+          STRATAKV_CRASH_ROUNDS: 50
+        run: ./build/stratakv_tests

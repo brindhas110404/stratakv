@@ -1,8 +1,8 @@
-// Benchmarks for EmberKV, using Google Benchmark.
+// Benchmarks for StrataKV, using Google Benchmark.
 //
 // Run from the build folder:
-//   ./emberkv_bench
-//   ./emberkv_bench --benchmark_filter=Get     (only the read benchmarks)
+//   ./stratakv_bench
+//   ./stratakv_bench --benchmark_filter=Get     (only the read benchmarks)
 //
 // Keys are 16 bytes and values 100 bytes, the same sizes LevelDB's db_bench
 // uses by default, so numbers can be compared side by side later.
@@ -15,13 +15,13 @@
 #include <random>
 #include <string>
 
-#include "emberkv/db.h"
+#include "stratakv/db.h"
 
 namespace {
 
-using emberkv::DB;
-using emberkv::Options;
-using emberkv::WriteOptions;
+using stratakv::DB;
+using stratakv::Options;
+using stratakv::WriteOptions;
 
 constexpr size_t kValueSize = 100;
 
@@ -35,7 +35,7 @@ class BenchDB {
  public:
   BenchDB() {
     std::string tmpl =
-        (std::filesystem::temp_directory_path() / "emberkv-bench-XXXXXX").string();
+        (std::filesystem::temp_directory_path() / "stratakv-bench-XXXXXX").string();
     path_ = ::mkdtemp(tmpl.data());
     if (!DB::Open(Options{}, path_, &db_).ok()) std::abort();
   }

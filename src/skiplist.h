@@ -23,7 +23,7 @@
 #include <random>
 #include <vector>
 
-namespace emberkv {
+namespace stratakv {
 
 // Comparator must provide: int operator()(const Key& a, const Key& b) const
 // returning <0, 0, or >0.
@@ -156,4 +156,4 @@ class SkipList {
   size_t size_ = 0;   // writer-only
 };
 
-}  // namespace emberkv
+}  // namespace stratakv

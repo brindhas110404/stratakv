@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace emberkv::crc32c {
+namespace stratakv::crc32c {
 
 // Returns the CRC-32C of data[0, n) continuing from a previous crc value
 // (pass 0 to start a new checksum).
@@ -15,4 +15,4 @@ uint32_t Extend(uint32_t crc, const char* data, size_t n);
 
 inline uint32_t Value(const char* data, size_t n) { return Extend(0, data, n); }
 
-}  // namespace emberkv::crc32c
+}  // namespace stratakv::crc32c

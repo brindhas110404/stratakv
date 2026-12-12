@@ -5,14 +5,14 @@
 #include <filesystem>
 #include <string>
 
-namespace emberkv::test {
+namespace stratakv::test {
 
 // A fresh, empty directory under the system temp folder, removed when the
 // object goes out of scope.
 class TempDir {
  public:
   TempDir() {
-    std::string tmpl = (std::filesystem::temp_directory_path() / "emberkv-test-XXXXXX").string();
+    std::string tmpl = (std::filesystem::temp_directory_path() / "stratakv-test-XXXXXX").string();
     char* p = ::mkdtemp(tmpl.data());
     if (p == nullptr) std::abort();
     path_ = p;
@@ -31,4 +31,4 @@ class TempDir {
   std::string path_;
 };
 
-}  // namespace emberkv::test
+}  // namespace stratakv::test

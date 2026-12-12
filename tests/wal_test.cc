@@ -9,7 +9,7 @@
 
 #include "test_util.h"
 
-namespace emberkv {
+namespace stratakv {
 namespace {
 
 std::vector<std::string> ReadAll(const std::string& path, WalReadResult* result) {
@@ -130,4 +130,4 @@ TEST(WalTest, GarbageTailIsIgnored) {
 }
 
 }  // namespace
-}  // namespace emberkv
+}  // namespace stratakv

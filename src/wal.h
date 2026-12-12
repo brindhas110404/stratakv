@@ -24,9 +24,9 @@
 #include <string>
 #include <string_view>
 
-#include "emberkv/status.h"
+#include "stratakv/status.h"
 
-namespace emberkv {
+namespace stratakv {
 
 constexpr size_t kWalHeaderSize = 8;  // crc32c + length
 
@@ -70,4 +70,4 @@ Status ReadWal(const std::string& path,
 // Cuts the file down to `size` bytes (used to remove a torn tail).
 Status TruncateFile(const std::string& path, uint64_t size);
 
-}  // namespace emberkv
+}  // namespace stratakv

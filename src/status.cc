@@ -1,6 +1,6 @@
-#include "emberkv/status.h"
+#include "stratakv/status.h"
 
-namespace emberkv {
+namespace stratakv {
 
 std::string Status::ToString() const {
   const char* name = "OK";
@@ -19,4 +19,4 @@ std::string Status::ToString() const {
   return out;
 }
 
-}  // namespace emberkv
+}  // namespace stratakv

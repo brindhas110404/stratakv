@@ -1,6 +1,6 @@
 #include "memtable.h"
 
-namespace emberkv {
+namespace stratakv {
 
 void MemTable::Add(SequenceNumber seq, ValueType type, std::string_view key,
                    std::string_view value) {
@@ -31,4 +31,4 @@ MemTable::LookupResult MemTable::Get(std::string_view key, std::string* value) c
   return LookupResult::kFound;
 }
 
-}  // namespace emberkv
+}  // namespace stratakv

@@ -2,7 +2,7 @@
 
 #include <array>
 
-namespace emberkv::crc32c {
+namespace stratakv::crc32c {
 namespace {
 
 // Reflected polynomial for CRC-32C.
@@ -32,4 +32,4 @@ uint32_t Extend(uint32_t crc, const char* data, size_t n) {
   return c ^ 0xFFFFFFFFu;
 }
 
-}  // namespace emberkv::crc32c
+}  // namespace stratakv::crc32c

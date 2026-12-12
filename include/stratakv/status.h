@@ -1,6 +1,6 @@
 // Status: the result of an operation that can fail.
 //
-// EmberKV does not throw exceptions across its public API. Every call that can
+// StrataKV does not throw exceptions across its public API. Every call that can
 // fail returns a Status, which is either OK or carries an error code and a
 // human-readable message.
 #pragma once
@@ -8,7 +8,7 @@
 #include <string>
 #include <string_view>
 
-namespace emberkv {
+namespace stratakv {
 
 class Status {
  public:
@@ -41,4 +41,4 @@ class Status {
   std::string msg_;
 };
 
-}  // namespace emberkv
+}  // namespace stratakv

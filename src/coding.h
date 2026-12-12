@@ -8,7 +8,7 @@
 #include <string>
 #include <string_view>
 
-namespace emberkv {
+namespace stratakv {
 
 inline void PutFixed32(std::string* dst, uint32_t v) {
   char buf[4];
@@ -52,4 +52,4 @@ inline bool GetLengthPrefixed(std::string_view* input, std::string_view* result)
   return true;
 }
 
-}  // namespace emberkv
+}  // namespace stratakv

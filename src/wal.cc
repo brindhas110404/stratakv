@@ -10,7 +10,7 @@
 #include "coding.h"
 #include "crc32c.h"
 
-namespace emberkv {
+namespace stratakv {
 namespace {
 
 Status ErrnoStatus(const std::string& context, int err) {
@@ -144,4 +144,4 @@ Status TruncateFile(const std::string& path, uint64_t size) {
   return Status::OK();
 }
 
-}  // namespace emberkv
+}  // namespace stratakv

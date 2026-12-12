@@ -13,7 +13,7 @@
 // A key the child was writing when it died may or may not be present (it was
 // never acknowledged), but nothing acknowledged may be missing.
 //
-// Set EMBERKV_CRASH_ROUNDS to run more rounds (default 30).
+// Set STRATAKV_CRASH_ROUNDS to run more rounds (default 30).
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -29,10 +29,10 @@
 #include <random>
 #include <string>
 
-#include "emberkv/db.h"
+#include "stratakv/db.h"
 #include "test_util.h"
 
-namespace emberkv {
+namespace stratakv {
 namespace {
 
 std::string KeyFor(uint64_t i) { return "key" + std::to_string(i); }
@@ -50,7 +50,7 @@ std::string ValueFor(uint64_t i) {
 }
 
 int Rounds() {
-  const char* env = std::getenv("EMBERKV_CRASH_ROUNDS");
+  const char* env = std::getenv("STRATAKV_CRASH_ROUNDS");
   int n = env != nullptr ? std::atoi(env) : 30;
   return n > 0 ? n : 30;
 }
@@ -137,4 +137,4 @@ TEST(CrashTest, AcknowledgedWritesSurviveKill9) {
 }
 
 }  // namespace
-}  // namespace emberkv
+}  // namespace stratakv

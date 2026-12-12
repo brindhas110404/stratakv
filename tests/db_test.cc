@@ -1,4 +1,4 @@
-#include "emberkv/db.h"
+#include "stratakv/db.h"
 
 #include <gtest/gtest.h>
 
@@ -12,7 +12,7 @@
 
 #include "test_util.h"
 
-namespace emberkv {
+namespace stratakv {
 namespace {
 
 std::unique_ptr<DB> OpenOrDie(const std::string& path) {
@@ -179,4 +179,4 @@ TEST(DBTest, ConcurrentReadsDuringWrites) {
 }
 
 }  // namespace
-}  // namespace emberkv
+}  // namespace stratakv

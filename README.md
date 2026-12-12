@@ -1,4 +1,4 @@
-# EmberKV
+# StrataKV
 
 A persistent key-value storage engine in C++20, built step by step toward a
 log-structured merge tree (LSM tree), the design behind Google's LevelDB and
@@ -14,22 +14,22 @@ crashes.
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build -j
-./build/emberkv_tests          # all tests, including the crash test
-./build/emberkv_bench          # benchmarks
+./build/stratakv_tests          # all tests, including the crash test
+./build/stratakv_bench          # benchmarks
 ```
 
 Requires CMake 3.20+ and a C++20 compiler (Clang or GCC) on macOS or Linux.
 GoogleTest and Google Benchmark are downloaded automatically by CMake.
 
 ```cpp
-#include "emberkv/db.h"
+#include "stratakv/db.h"
 
-std::unique_ptr<emberkv::DB> db;
-emberkv::Status s = emberkv::DB::Open(emberkv::Options{}, "/tmp/mydb", &db);
-s = db->Put(emberkv::WriteOptions{}, "user:42", "hello");
+std::unique_ptr<stratakv::DB> db;
+stratakv::Status s = stratakv::DB::Open(stratakv::Options{}, "/tmp/mydb", &db);
+s = db->Put(stratakv::WriteOptions{}, "user:42", "hello");
 std::string value;
 s = db->Get("user:42", &value);          // OK, value == "hello"
-s = db->Delete(emberkv::WriteOptions{}, "user:42");
+s = db->Delete(stratakv::WriteOptions{}, "user:42");
 s = db->Get("user:42", &value);          // NotFound
 ```
 
@@ -88,11 +88,11 @@ All tests also run under **AddressSanitizer + UndefinedBehaviorSanitizer** and
 **ThreadSanitizer** in CI, on Linux and macOS:
 
 ```bash
-cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DEMBERKV_SANITIZER=thread -DEMBERKV_BUILD_BENCH=OFF
-cmake --build build-tsan -j && ./build-tsan/emberkv_tests
+cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DSTRATAKV_SANITIZER=thread -DSTRATAKV_BUILD_BENCH=OFF
+cmake --build build-tsan -j && ./build-tsan/stratakv_tests
 ```
 
-Run more crash rounds with `EMBERKV_CRASH_ROUNDS=500 ./build/emberkv_tests --gtest_filter='Crash*'`.
+Run more crash rounds with `STRATAKV_CRASH_ROUNDS=500 ./build/stratakv_tests --gtest_filter='Crash*'`.
 
 ### Results so far
 
@@ -103,7 +103,7 @@ them as rough.
 | Check | MacBook Pro | Linux VM |
 |---|---|---|
 | Unit tests | 22 / 22 pass | 22 / 22 pass, also clean under ASan+UBSan and TSan |
-| Crash test (`EMBERKV_CRASH_ROUNDS=200`) | 200 / 200 rounds, twice: 124,985 and 123,136 acknowledged writes verified, 0 lost | 200 / 200 rounds, 101,254 acknowledged writes verified, 0 lost |
+| Crash test (`STRATAKV_CRASH_ROUNDS=200`) | 200 / 200 rounds, twice: 124,985 and 123,136 acknowledged writes verified, 0 lost | 200 / 200 rounds, 101,254 acknowledged writes verified, 0 lost |
 
 | Benchmark (16 B keys, 100 B values) | MacBook Pro | Linux VM |
 |---|---|---|
@@ -115,7 +115,7 @@ them as rough.
 | Writes with `sync=true` | ~255 ops/s | ~11 K ops/s |
 
 Why synced writes are so much slower on the Mac: plain `fsync` on macOS does not
-force the drive to flush its own cache, so EmberKV uses `F_FULLFSYNC`, which
+force the drive to flush its own cache, so StrataKV uses `F_FULLFSYNC`, which
 waits until the data is really on stable storage (about 4 ms per write). That
 is the honest cost of real durability on this hardware.
 
@@ -125,7 +125,7 @@ are not comparable with LevelDB yet. That comparison is planned for Week 4.
 ## Project layout
 
 ```
-include/emberkv/   public API: db.h, status.h
+include/stratakv/   public API: db.h, status.h
 src/
   db.cc            DB: open, recovery, write path, read path
   memtable.*       versioned entries on top of the skip list
