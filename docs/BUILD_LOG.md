@@ -262,6 +262,12 @@ would make files written on one machine fail their checksums on another.
 
 - 69 tests pass, clean under both sanitizers. Crash test: 200 of 200 rounds,
   **389,903** acknowledged writes verified, **0 lost**.
+- **Final snapshot on the MacBook Pro** (median of 3 runs, which agreed within
+  about 1%): against LevelDB, random writes 0.90x, random reads 0.81x,
+  sequential writes 0.73x, scans 0.42x, and StrataKV ahead on missing keys
+  (2.03x) and hot keys (1.66x). Hardware CRC confirmed in use (ARMv8). Crash
+  test 200 of 200 rounds, 31,175 acknowledged writes verified, 0 lost. All
+  CI jobs (Linux and macOS, normal, ASan, TSan) green on every commit.
 
 **Being careful with the numbers.**
 - **Noise:** LevelDB's results moved 15 to 20% between runs on this 2-core

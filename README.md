@@ -219,14 +219,20 @@ STRATAKV_CRASH_ROUNDS=500 ./build/stratakv_tests --gtest_filter='Crash*'
 
 ## Results
 
-Measured on a 2-core Linux cloud VM (GCC 13). Numbers vary a lot between
-machines; earlier stages' numbers, including a MacBook Pro, are in the
+Measured on two machines: an **Apple Silicon MacBook Pro** (8 cores, macOS,
+Apple Clang 17) and a **2-core Linux cloud VM** (GCC 13). Numbers vary a lot
+between machines; earlier stages' numbers are in the
 [build log](docs/BUILD_LOG.md).
 
-| Check | Result |
-|---|---|
-| Tests | 69 / 69 pass, also clean under ASan+UBSan and TSan |
-| Crash test, 200 rounds, with compaction | 200 / 200 `kill -9` rounds recovered, **389,903** acknowledged writes verified, **0 lost**; 1,036 of 1,037 files had been compacted below level 0 |
+| Check | MacBook Pro | Linux VM |
+|---|---|---|
+| Tests | 69 / 69 pass | 69 / 69 pass, also clean under ASan+UBSan and TSan |
+| CI (GitHub Actions) | macOS: normal, ASan, TSan all pass | Linux: normal, ASan, TSan all pass |
+| Crash test, 200 rounds, with compaction | 200 / 200 `kill -9` rounds recovered, **31,175** acknowledged writes verified, **0 lost** | 200 / 200 rounds recovered, **389,903** acknowledged writes verified, **0 lost** |
+| CRC-32C | hardware (ARMv8 CRC instruction) | hardware (SSE4.2) |
+
+(The Mac verifies fewer writes in the same 200 rounds because every flush
+waits for `F_FULLFSYNC`, a real flush of the drive's cache, about 4 ms.)
 
 ### Against LevelDB
 
@@ -235,39 +241,43 @@ Google's LevelDB 1.23, built from source next to StrataKV
 machine, same keys in the same order, same settings for both: 500,000 entries,
 16 B keys, 100 B values, no compression, 4 MB write buffer, 4 KB blocks, 2 MB
 files, 10-bit Bloom filters, 8 MB block cache. Reads run after each engine's
-own background compactions have finished. Median of 3 runs.
+own background compactions have finished. Median of 3 runs on each machine.
 
-| Workload | StrataKV | LevelDB | StrataKV / LevelDB |
-|---|---|---|---|
-| Sequential writes | 773 K/s | 1.19 M/s | 0.69x |
-| Random writes | 502 K/s | 745 K/s | 0.67x |
-| Random reads (keys exist) | 148 K/s | 268 K/s | 0.60x |
-| Reads of missing keys | **1.02 M/s** | 599 K/s | **1.49x** |
-| Hot reads (1% of keys) | **1.46 M/s** | 1.14 M/s | **1.25x** |
-| Seek + scan 100 (entries/s) | 3.4 M/s | 7.9 M/s | 0.42x |
+| Workload | StrataKV (Mac) | LevelDB (Mac) | **StrataKV / LevelDB, Mac** | StrataKV / LevelDB, Linux |
+|---|---|---|---|---|
+| Sequential writes | 272 K/s | 374 K/s | 0.73x | 0.69x |
+| Random writes | 233 K/s | 259 K/s | **0.90x** | 0.67x |
+| Random reads (keys exist) | 370 K/s | 455 K/s | **0.81x** | 0.60x |
+| Reads of missing keys | **1.87 M/s** | 920 K/s | **2.03x** | 1.49x |
+| Hot reads (1% of keys) | **1.84 M/s** | 1.11 M/s | **1.66x** | 1.25x |
+| Seek + scan 100 (entries/s) | 6.3 M/s | 15.0 M/s | 0.42x | 0.42x |
 
-**Reading this honestly.** LevelDB is faster at writes, random reads and scans.
-Its blocks are smaller (keys are prefix-compressed, lengths are varints:
-56 MB on disk against StrataKV's 64 MB), so more of the data fits in each
-cached block, and its block format supports binary search inside a block.
-StrataKV is faster when a key is missing and on hot keys; LevelDB was not
-profiled, so the exact reason is not known. These are single-machine
-measurements on a busy 2-core VM, not universal truths.
+On the Mac, the three runs agreed within about 1%; the Linux VM was noisier
+(15 to 20% between runs).
+
+**Reading this honestly.** LevelDB is faster at writes, random reads and,
+clearly, scans. Its blocks are smaller (keys are prefix-compressed, lengths
+are varints: 56 MB on disk against StrataKV's 64 MB), so more of the data fits
+in each cached block, and its block format supports binary search inside a
+block. StrataKV is faster when a key is missing and on hot keys, on both
+machines; LevelDB was not profiled, so the exact reason is not known. These
+are measurements on two machines, not universal truths.
 
 ### Profiling: one hot spot, found and fixed
 
-Callgrind on 20,000 random reads showed **58% of all CPU instructions** inside
-the CRC-32C checksum (verifying every 4 KB block read). The original version
-processed one byte per step through a lookup table. It now uses the CPU's
-CRC-32C instruction (SSE4.2 on x86-64, ARMv8 CRC on Apple Silicon), 8 bytes per
-instruction, with the table version kept as a fallback and tested against it.
+Callgrind on 20,000 random reads (Linux VM) showed **58% of all CPU
+instructions** inside the CRC-32C checksum (verifying every 4 KB block read).
+The original version processed one byte per step through a lookup table. It
+now uses the CPU's CRC-32C instruction (SSE4.2 on x86-64, ARMv8 CRC on Apple
+Silicon), 8 bytes per instruction, with the table version kept as a fallback
+and tested against it.
 
 | Same 20,000 reads | Before | After |
 |---|---|---|
 | CPU instructions, total | 352.7 M | 160.3 M (2.2x fewer) |
 | CPU instructions in CRC | 205.5 M | 9.7 M (21x fewer) |
 
-| Against LevelDB (median of 3) | Before | After | StrataKV speedup |
+| Against LevelDB, Linux VM (median of 3) | Before | After | StrataKV speedup |
 |---|---|---|---|
 | Random reads | 0.24x | 0.60x | 2.0x |
 | Seek + scan 100 | 0.16x | 0.42x | 2.0x |
@@ -283,32 +293,34 @@ The next hot spots in the same profile: zero-filling read buffers before
 The same 200,000 keys (about 26 MB, written in random order), read in
 different layouts (`./build/stratakv_bench`):
 
-| Layout | Files | Read existing key | Read missing key | Seek + scan 100 (entries/s) |
-|---|---|---|---|---|
-| Level 0 only (no compaction), no cache | 35, all overlapping | 338 K/s | 439 K/s | 983 K/s |
-| Compacted into levels, no cache | 13 | 550 K/s | **4.8 M/s** (11x) | **8.0 M/s** (8x) |
-| Levels + 64 MB cache (all data fits) | 15 | **706 K/s** | | 5.7 M/s |
+| Layout | Read existing key (Mac / Linux) | Read missing key (Mac / Linux) | Seek + scan 100, entries/s (Mac / Linux) |
+|---|---|---|---|
+| Level 0 only (no compaction), no cache: 35 overlapping files | 374 K / 338 K | 463 K / 439 K | 1.29 M / 983 K |
+| Compacted into levels, no cache: about 15 files | 554 K / 550 K | **3.07 M / 4.8 M** | 6.3 M / **8.0 M** |
+| Levels + 64 MB cache (all data fits) | **1.39 M / 706 K** | | **11.4 M** / 5.7 M |
 
-A surprise worth noting: with the hardware CRC, **scans got faster without
-the block cache than with it**. In this benchmark the files sit in the
-operating system's page cache, so re-reading and re-checking a block costs
-less than the cache's lock and hash lookup. On a real disk, or with data that
-does not fit in the page cache, the block cache would matter far more.
+Compaction makes missing-key reads 6 to 11x faster and scans 5 to 8x faster
+on both machines. The block cache behaves differently on the two: on the Mac
+it nearly doubles scan speed, while on the Linux VM, scans were faster
+**without** it. There the files sit in the operating system's page cache and
+the hardware CRC is cheap, so re-reading and re-checking a block costs less
+than the cache's lock and hash lookup. On a real disk, or with data that does
+not fit in the page cache, the block cache would matter far more.
 
 **Write amplification.** Writing 200,000 random keys (100,000 distinct,
 22 MB of user data) with compaction on: about **4 bytes written to disk per
-byte of user data**, 13 MB live on disk at the end.
+byte of user data** (3.96x on both machines), 13 MB live on disk at the end.
 
 **Other benchmarks** (16 B keys, 100 B values, default options):
 
-| Benchmark | Throughput |
-|---|---|
-| Sequential writes | ~977 K ops/s |
-| Random writes | ~657 K ops/s |
-| Writes with `sync=true` | ~16 K ops/s (disk bound) |
-| Random reads, 100 K keys | ~522 K ops/s |
-| Random reads, 1 M keys | ~314 K ops/s |
-| Reads of missing keys | ~4.8 M ops/s |
+| Benchmark | MacBook Pro | Linux VM |
+|---|---|---|
+| Sequential writes | ~407 K ops/s | ~977 K ops/s |
+| Random writes | ~373 K ops/s | ~657 K ops/s |
+| Writes with `sync=true` | ~256 ops/s (`F_FULLFSYNC`) | ~16 K ops/s |
+| Random reads, 100 K keys | ~1.05 M ops/s | ~522 K ops/s |
+| Random reads, 1 M keys | ~410 K ops/s | ~314 K ops/s |
+| Reads of missing keys | ~6.3 M ops/s | ~4.8 M ops/s |
 
 ## Limitations (what production engines do that StrataKV does not)
 
