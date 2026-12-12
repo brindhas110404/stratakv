@@ -1,0 +1,140 @@
+// Crash test: does every ACKNOWLEDGED write survive a real process crash?
+//
+// Each round:
+//   1. fork() a child process that opens the DB and writes keys in a loop.
+//      After each Put returns OK, the child reports the key's index to the
+//      parent through a pipe. That report is the "acknowledgement".
+//   2. The parent waits a random few milliseconds, then kills the child with
+//      SIGKILL (kill -9): no destructors, no cleanup, possibly in the middle
+//      of a write() to the log.
+//   3. The parent reopens the DB and checks that every acknowledged key is
+//      there with the right value.
+//
+// A key the child was writing when it died may or may not be present (it was
+// never acknowledged), but nothing acknowledged may be missing.
+//
+// Set EMBERKV_CRASH_ROUNDS to run more rounds (default 30).
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+
+#include "emberkv/db.h"
+#include "test_util.h"
+
+namespace emberkv {
+namespace {
+
+std::string KeyFor(uint64_t i) { return "key" + std::to_string(i); }
+std::string ValueFor(uint64_t i) {
+  return "value-" + std::to_string(i) + "-" + std::string(i % 97, static_cast<char>('a' + i % 26));
+}
+
+[[noreturn]] void ChildWriter(const std::string& path, uint64_t start, int ack_fd) {
+  std::unique_ptr<DB> db;
+  if (!DB::Open(Options{}, path, &db).ok()) _exit(2);
+  for (uint64_t i = start;; ++i) {
+    if (!db->Put(WriteOptions{}, KeyFor(i), ValueFor(i)).ok()) _exit(3);
+    if (::write(ack_fd, &i, sizeof(i)) != static_cast<ssize_t>(sizeof(i))) _exit(4);
+  }
+}
+
+int Rounds() {
+  const char* env = std::getenv("EMBERKV_CRASH_ROUNDS");
+  int n = env != nullptr ? std::atoi(env) : 30;
+  return n > 0 ? n : 30;
+}
+
+TEST(CrashTest, AcknowledgedWritesSurviveKill9) {
+  test::TempDir dir;
+  std::mt19937 rng(std::random_device{}());
+  const int rounds = Rounds();
+
+  uint64_t next_key = 0;        // first key the next child will write
+  uint64_t total_verified = 0;  // acknowledged writes checked after crashes
+  int rounds_without_inflight = 0;  // rounds where the in-flight write did not land
+
+  for (int round = 0; round < rounds; ++round) {
+    int fds[2];
+    ASSERT_EQ(0, ::pipe(fds));
+
+    pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+      ::close(fds[0]);
+      ChildWriter(dir.path(), next_key, fds[1]);
+    }
+    ::close(fds[1]);
+
+    // Collect acknowledgements until a random deadline, then kill.
+    // Start just below this round's first key, so a child killed before its
+    // first ack is handled correctly.
+    int64_t max_acked = static_cast<int64_t>(next_key) - 1;
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(5 + static_cast<int>(rng() % 60));
+    std::string pending;  // bytes of a partially received ack
+    auto drain = [&](int timeout_ms) {
+      pollfd p{fds[0], POLLIN, 0};
+      if (::poll(&p, 1, timeout_ms) <= 0) return false;
+      char buf[4096];
+      ssize_t n = ::read(fds[0], buf, sizeof(buf));
+      if (n <= 0) return false;
+      pending.append(buf, static_cast<size_t>(n));
+      while (pending.size() >= sizeof(uint64_t)) {
+        uint64_t idx;
+        std::memcpy(&idx, pending.data(), sizeof(idx));
+        max_acked = static_cast<int64_t>(idx);
+        pending.erase(0, sizeof(uint64_t));
+      }
+      return true;
+    };
+    while (std::chrono::steady_clock::now() < deadline) drain(1);
+
+    ASSERT_EQ(0, ::kill(pid, SIGKILL));
+    int status = 0;
+    ASSERT_EQ(pid, ::waitpid(pid, &status, 0));
+    ASSERT_TRUE(WIFSIGNALED(status)) << "child exited early with code "
+                                     << (WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    while (drain(0)) {}  // acks the child sent just before dying
+    ::close(fds[0]);
+
+    // Reopen and verify.
+    std::unique_ptr<DB> db;
+    Status s = DB::Open(Options{}, dir.path(), &db);
+    ASSERT_TRUE(s.ok()) << "round " << round << ": " << s.ToString();
+    std::string v;
+    for (int64_t i = static_cast<int64_t>(next_key); i <= max_acked; ++i) {
+      auto k = static_cast<uint64_t>(i);
+      Status g = db->Get(KeyFor(k), &v);
+      ASSERT_TRUE(g.ok()) << "round " << round << ": lost acknowledged key " << k;
+      ASSERT_EQ(ValueFor(k), v) << "round " << round << ": wrong value for key " << k;
+      ++total_verified;
+    }
+    // At most one write (the one in flight) can exist beyond the last ack.
+    uint64_t after = static_cast<uint64_t>(max_acked + 1);
+    bool in_flight_landed = db->Get(KeyFor(after), &v).ok();
+    if (!in_flight_landed) ++rounds_without_inflight;
+    EXPECT_TRUE(db->Get(KeyFor(after + 1), &v).IsNotFound()) << "round " << round;
+
+    next_key = in_flight_landed ? after + 1 : after;
+  }
+
+  RecordProperty("rounds", rounds);
+  RecordProperty("acknowledged_writes_verified", static_cast<int>(total_verified));
+  std::printf("[ crash    ] %d/%d kill -9 rounds recovered, %llu acknowledged writes verified, "
+              "%d rounds ended without the in-flight write\n",
+              rounds, rounds, static_cast<unsigned long long>(total_verified), rounds_without_inflight);
+}
+
+}  // namespace
+}  // namespace emberkv

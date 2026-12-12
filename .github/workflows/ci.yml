@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / ${{ matrix.sanitizer || 'release' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        sanitizer: ["", address, thread]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=${{ matrix.sanitizer && 'Debug' || 'RelWithDebInfo' }}
+          -DEMBERKV_SANITIZER=${{ matrix.sanitizer }}
+          -DEMBERKV_BUILD_BENCH=${{ matrix.sanitizer && 'OFF' || 'ON' }}
+
+      - name: Build
+        run: cmake --build build -j 3
+
+      - name: Test
+        env:
+          EMBERKV_CRASH_ROUNDS: 50
+        run: ./build/emberkv_tests
