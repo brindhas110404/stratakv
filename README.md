@@ -12,6 +12,9 @@ data in: memory first, then sorted files on disk.
   file (SSTable) with a Bloom filter. A MANIFEST, updated atomically, records
   which files are live. Reads check memory, then files from newest to oldest.
 
+How it was built, week by week, including what went wrong and how it was
+fixed: **[docs/BUILD_LOG.md](docs/BUILD_LOG.md)**.
+
 Every acknowledged write survives the process being killed with `kill -9`,
 including in the middle of writing a table file. The test suite checks this
 with hundreds of real crashes.
