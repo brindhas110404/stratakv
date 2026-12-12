@@ -5,7 +5,7 @@ merge tree (LSM tree), the design behind Google's LevelDB and Meta's RocksDB.
 The name comes from the layers (strata) an LSM tree keeps its data in: memory
 first, then levels of sorted files on disk.
 
-**Status: Stage 3 of 4 done.**
+**Status: complete (Stage 4 of 4).**
 - Crash-safe **write-ahead log** with checksums; concurrent in-memory **skip list**.
 - Memory flushed to immutable sorted files (**SSTables**) with **Bloom filters**,
   tracked by an atomically updated **MANIFEST**.
@@ -13,6 +13,9 @@ first, then levels of sorted files on disk.
   through levels L0 to L6, keeping only the newest version of each key and
   dropping deletions. Writes stall if compaction falls behind.
 - An **LRU block cache** and **range scans** with snapshot isolation.
+- **Benchmarked against Google's LevelDB** on the same machine, then
+  **profiled**: checksums took 58% of read CPU time, so they now use the CPU's
+  CRC-32C instruction (2x faster random reads and scans).
 
 Every acknowledged write survives the process being killed with `kill -9`,
 including in the middle of a flush or a compaction. The test suite checks this
@@ -28,6 +31,11 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build -j
 ./build/stratakv_tests          # all tests, including the crash test
 ./build/stratakv_bench          # benchmarks
+
+# optional: download LevelDB and compare (takes a few minutes)
+cmake -S . -B build -DSTRATAKV_COMPARE_LEVELDB=ON
+cmake --build build -j --target compare_leveldb
+./build/compare_leveldb
 ```
 
 Requires CMake 3.20+ and a C++20 compiler (Clang or GCC) on macOS or Linux.
@@ -173,7 +181,7 @@ by user key and then newest first.
 | **Deletes are tombstones**, not removals | An older value may sit in a deeper level; the newer tombstone hides it until compaction can drop both. |
 | **Table files are immutable** | Written once, never edited: readers need no locks, and a crash can never leave a file half-changed. |
 | **MANIFEST rewritten atomically (temp file + rename)** | Rename is atomic, so after a crash the MANIFEST is entirely old or entirely new. Plain text with its own checksum line, so you can `cat` it. |
-| **Leveled compaction (LevelDB-style)** rather than size-tiered | Keeps one file per level per lookup and little wasted space (measured: 3.6x write amplification on random overwrites). Tiered compaction writes less but reads and stores more. |
+| **Leveled compaction (LevelDB-style)** rather than size-tiered | Keeps one file per level per lookup and little wasted space (measured: about 4x write amplification on random overwrites). Tiered compaction writes less but reads and stores more. |
 | **Level 0 compacts all its files at once; overlap uses the combined range** | L0 files overlap each other, and gaps between them can hide a level-1 file that must also be merged, or the output would overlap it. |
 | **One background compaction thread** | Simple and deterministic. Flushes stay on the writer's thread; slow work (merging, writing files) never holds a lock. |
 | **Write stalls at 12 level-0 files** | Back-pressure: without it, a fast writer would make reads slower and slower. |
@@ -186,7 +194,7 @@ by user key and then newest first.
 
 ## Testing
 
-68 tests in 15 suites, all also run under **AddressSanitizer + UndefinedBehaviorSanitizer** and
+69 tests in 15 suites, all also run under **AddressSanitizer + UndefinedBehaviorSanitizer** and
 **ThreadSanitizer** in CI on Linux and macOS.
 
 | Test suite | What it checks |
@@ -197,7 +205,8 @@ by user key and then newest first.
 | `block_cache_test` | Hits and misses, capacity, LRU keeps a hot block, evicted blocks stay valid for their reader, repeated DB reads never touch the disk. |
 | `flush_test` | Stage 2 behaviour with compaction turned off: data across memory and files, deletes hiding older values, orphan cleanup, damaged MANIFEST or missing table fails Open, Bloom skip rate, concurrent readers during flushes. |
 | `table_test` | Many blocks; versions and tombstones; Bloom vs no Bloom; damaged blocks detected (first block already at Open); truncated and foreign files. |
-| `bloom_test`, `manifest_test`, `wal_test`, `db_test`, `skiplist_test`, `crc32c_test` | No false negatives; every changed MANIFEST byte detected; Stage 2 MANIFEST still readable; torn log tails at every cut point; basics and concurrency. |
+| `crc32c_test` | Known answers from RFC 3720; the hardware CRC instruction and the portable table version agree for every length 0 to 4 KB and every starting alignment. Prints which one is in use. |
+| `bloom_test`, `manifest_test`, `wal_test`, `db_test`, `skiplist_test` | No false negatives; every changed MANIFEST byte detected; Stage 2 MANIFEST still readable; torn log tails at every cut point; basics and concurrency. |
 
 ```bash
 # ThreadSanitizer build
@@ -210,39 +219,110 @@ STRATAKV_CRASH_ROUNDS=500 ./build/stratakv_tests --gtest_filter='Crash*'
 
 ## Results
 
-Measured on a 2-core Linux cloud VM (GCC 13), single runs. Numbers vary a lot
-between machines; earlier stages' numbers, including a MacBook Pro, are in the
+Measured on a 2-core Linux cloud VM (GCC 13). Numbers vary a lot between
+machines; earlier stages' numbers, including a MacBook Pro, are in the
 [build log](docs/BUILD_LOG.md).
 
 | Check | Result |
 |---|---|
-| Tests | 68 / 68 pass, also clean under ASan+UBSan and TSan (concurrency tests repeated 5 times under TSan) |
-| Crash test, 200 rounds, with compaction | 200 / 200 `kill -9` rounds recovered, **302,668** acknowledged writes verified, **0 lost**; 797 of 801 files had been compacted below level 0 |
+| Tests | 69 / 69 pass, also clean under ASan+UBSan and TSan |
+| Crash test, 200 rounds, with compaction | 200 / 200 `kill -9` rounds recovered, **389,903** acknowledged writes verified, **0 lost**; 1,036 of 1,037 files had been compacted below level 0 |
 
-**What compaction and the block cache change.** The same 200,000 keys (about
-26 MB, written in random order), read in four layouts:
+### Against LevelDB
 
-| Layout | Files | Read existing key | Read missing key | Range scan (entries/s) |
+Google's LevelDB 1.23, built from source next to StrataKV
+(`-DSTRATAKV_COMPARE_LEVELDB=ON`, then `./build/compare_leveldb`). Same
+machine, same keys in the same order, same settings for both: 500,000 entries,
+16 B keys, 100 B values, no compression, 4 MB write buffer, 4 KB blocks, 2 MB
+files, 10-bit Bloom filters, 8 MB block cache. Reads run after each engine's
+own background compactions have finished. Median of 3 runs.
+
+| Workload | StrataKV | LevelDB | StrataKV / LevelDB |
+|---|---|---|---|
+| Sequential writes | 773 K/s | 1.19 M/s | 0.69x |
+| Random writes | 502 K/s | 745 K/s | 0.67x |
+| Random reads (keys exist) | 148 K/s | 268 K/s | 0.60x |
+| Reads of missing keys | **1.02 M/s** | 599 K/s | **1.49x** |
+| Hot reads (1% of keys) | **1.46 M/s** | 1.14 M/s | **1.25x** |
+| Seek + scan 100 (entries/s) | 3.4 M/s | 7.9 M/s | 0.42x |
+
+**Reading this honestly.** LevelDB is faster at writes, random reads and scans.
+Its blocks are smaller (keys are prefix-compressed, lengths are varints:
+56 MB on disk against StrataKV's 64 MB), so more of the data fits in each
+cached block, and its block format supports binary search inside a block.
+StrataKV is faster when a key is missing and on hot keys; LevelDB was not
+profiled, so the exact reason is not known. These are single-machine
+measurements on a busy 2-core VM, not universal truths.
+
+### Profiling: one hot spot, found and fixed
+
+Callgrind on 20,000 random reads showed **58% of all CPU instructions** inside
+the CRC-32C checksum (verifying every 4 KB block read). The original version
+processed one byte per step through a lookup table. It now uses the CPU's
+CRC-32C instruction (SSE4.2 on x86-64, ARMv8 CRC on Apple Silicon), 8 bytes per
+instruction, with the table version kept as a fallback and tested against it.
+
+| Same 20,000 reads | Before | After |
+|---|---|---|
+| CPU instructions, total | 352.7 M | 160.3 M (2.2x fewer) |
+| CPU instructions in CRC | 205.5 M | 9.7 M (21x fewer) |
+
+| Against LevelDB (median of 3) | Before | After | StrataKV speedup |
+|---|---|---|---|
+| Random reads | 0.24x | 0.60x | 2.0x |
+| Seek + scan 100 | 0.16x | 0.42x | 2.0x |
+| Sequential writes | 0.44x | 0.69x | 1.4x |
+| Random writes | 0.42x | 0.67x | 1.3x |
+| Missing / hot reads | 1.45x / 1.28x | 1.49x / 1.25x | no change (no CRC on those paths) |
+
+The next hot spots in the same profile: zero-filling read buffers before
+`pread` (`memset`, 16%) and the linear key scan inside a block (`memcmp`, 13%).
+
+### Compaction and the block cache
+
+The same 200,000 keys (about 26 MB, written in random order), read in
+different layouts (`./build/stratakv_bench`):
+
+| Layout | Files | Read existing key | Read missing key | Seek + scan 100 (entries/s) |
 |---|---|---|---|---|
-| Stage 2: level 0 only, no cache | 35, all overlapping | 73 K/s | 204 K/s | 213 K/s |
-| Compacted into levels, no cache | 13 | 92 K/s | **3.8 M/s** (18x) | 1.8 M/s (8x) |
-| Levels + 8 MB cache (default, data does not fit) | 13 | 113 K/s | | |
-| Levels + 64 MB cache (all data fits) | 13 | **621 K/s** (8.5x) | | **5.5 M/s** (26x) |
+| Level 0 only (no compaction), no cache | 35, all overlapping | 338 K/s | 439 K/s | 983 K/s |
+| Compacted into levels, no cache | 13 | 550 K/s | **4.8 M/s** (11x) | **8.0 M/s** (8x) |
+| Levels + 64 MB cache (all data fits) | 15 | **706 K/s** | | 5.7 M/s |
+
+A surprise worth noting: with the hardware CRC, **scans got faster without
+the block cache than with it**. In this benchmark the files sit in the
+operating system's page cache, so re-reading and re-checking a block costs
+less than the cache's lock and hash lookup. On a real disk, or with data that
+does not fit in the page cache, the block cache would matter far more.
 
 **Write amplification.** Writing 200,000 random keys (100,000 distinct,
-22 MB of user data) with compaction on: **3.6 bytes written to disk per byte
-of user data**, 12 MB live on disk at the end.
+22 MB of user data) with compaction on: about **4 bytes written to disk per
+byte of user data**, 13 MB live on disk at the end.
 
 **Other benchmarks** (16 B keys, 100 B values, default options):
 
 | Benchmark | Throughput |
 |---|---|
-| Sequential writes | ~664 K ops/s |
-| Random writes | ~511 K ops/s |
-| Writes with `sync=true` | ~11 K ops/s (disk bound) |
-| Random reads, 100 K keys | ~233 K ops/s |
-| Random reads, 1 M keys | ~78 K ops/s |
-| Reads of missing keys | ~5.6 M ops/s |
+| Sequential writes | ~977 K ops/s |
+| Random writes | ~657 K ops/s |
+| Writes with `sync=true` | ~16 K ops/s (disk bound) |
+| Random reads, 100 K keys | ~522 K ops/s |
+| Random reads, 1 M keys | ~314 K ops/s |
+| Reads of missing keys | ~4.8 M ops/s |
+
+## Limitations (what production engines do that StrataKV does not)
+
+- **No write batching or group commit.** Each write is its own log append;
+  LevelDB merges concurrent writers into one log write.
+- **No compression, no prefix compression, no restart points in blocks.**
+  Files are larger than LevelDB's and a block is scanned linearly.
+- **One compaction thread**, no subcompactions, no rate limiting, and no
+  slowdown before the hard write stop.
+- **Iterators are forward only**, and there is no public snapshot API (an
+  iterator is the only way to read a point in time).
+- **The MANIFEST is rewritten in full** on every change, instead of appending
+  edits to a log. Fine for hundreds of files, not for millions.
+- **Tested on Linux and macOS only**, on local file systems.
 
 ## Project layout
 
@@ -265,9 +345,11 @@ src/
   wal.*             write-ahead log writer and reader
   internal_key.h    user key + sequence number + type, and their order
   file_util.*       POSIX file helpers: fsync, atomic write, pread
-  crc32c.*, coding.h
+  crc32c.*          CRC-32C: CPU instruction (x86-64 SSE4.2, ARMv8) with a table fallback
+  coding.h          little-endian encoding helpers
 tests/              GoogleTest suites, including the crash test
-bench/              Google Benchmark suite
+bench/db_bench.cc   Google Benchmark suite
+bench/compare_leveldb.cc   StrataKV vs LevelDB (optional, -DSTRATAKV_COMPARE_LEVELDB=ON)
 docs/BUILD_LOG.md   stage-by-stage build log
 ```
 
@@ -276,4 +358,8 @@ docs/BUILD_LOG.md   stage-by-stage build log
 - [x] **Stage 1:** skip list memtable, write-ahead log with checksums, crash recovery, Put/Get/Delete, crash test, sanitizers, CI
 - [x] **Stage 2:** flush memtables to SSTable files with a block index and Bloom filters; atomic MANIFEST; log rotation; orphan cleanup
 - [x] **Stage 3:** leveled compaction in a background thread with write stalls; LRU block cache; iterators and range scans with snapshot isolation
-- [ ] **Stage 4:** benchmarks against LevelDB on the same machine; profile and speed up one hot path (for example hardware CRC); design write-up
+- [x] **Stage 4:** head-to-head benchmark against LevelDB on the same machine; profiled reads with callgrind and replaced the table CRC with the CPU's CRC-32C instruction (2x faster reads and scans); limitations written up
+
+**Possible next steps:** group commit for concurrent writers; restart points
+and prefix compression in blocks; avoiding the buffer zero-fill on reads;
+a public snapshot API; reverse iteration.

@@ -219,4 +219,80 @@ the disk with no caching. There was also no way to read keys in order.
 
 ---
 
-## Stage 4: (next) LevelDB comparison and profiling
+## Stage 4: Measure against LevelDB, then profile and fix a hot spot
+
+**Problem.** Every number so far compared StrataKV only with itself. How does
+it compare with a real engine, and where does its time actually go?
+
+**Approach.**
+- **A head-to-head benchmark** (`bench/compare_leveldb.cc`): CMake downloads
+  and builds Google's LevelDB 1.23 next to StrataKV, and one program runs the
+  same six workloads on both: sequential and random writes, random reads,
+  missing-key reads, hot reads, and seek-plus-scan. Same keys in the same
+  order, same settings (no compression, 4 MB write buffer, 4 KB blocks, 2 MB
+  files, 10-bit Bloom filters, 8 MB cache). Each result is the median of 3 runs.
+- **Profile, don't guess:** Valgrind's callgrind on 20,000 random reads,
+  counting the CPU instructions spent in each function.
+
+**What the measurements showed.**
+- **LevelDB was much faster at most things:** about 4x on random reads, 6x
+  on scans, 2.3x on writes. StrataKV was faster only on missing keys (1.45x)
+  and hot keys (1.28x).
+- **The profile was unambiguous: 58% of all CPU instructions on random reads
+  were inside the CRC-32C checksum**, which verifies every 4 KB block read.
+  The Stage 1 version processed one byte per step through a lookup table.
+
+**The fix.** Use the CPU's own CRC-32C instruction, which processes 8 bytes
+at a time: SSE4.2 `crc32` on x86-64 (chosen at runtime, after checking the CPU
+supports it) and ARMv8 `crc32cx` on Apple Silicon. The table version stays as
+a fallback. A new test checks that both versions give identical results for
+every length from 0 to 4 KB at every starting alignment, since a mismatch
+would make files written on one machine fail their checksums on another.
+
+**Result.**
+
+| | Before | After |
+|---|---|---|
+| CPU instructions for 20,000 reads | 352.7 M | 160.3 M (2.2x fewer) |
+| ...of which CRC | 205.5 M | 9.7 M (21x fewer) |
+| Random reads vs LevelDB | 0.24x | 0.60x (StrataKV itself 2.0x faster) |
+| Seek + scan vs LevelDB | 0.16x | 0.42x (2.0x faster) |
+| Sequential / random writes vs LevelDB | 0.44x / 0.42x | 0.69x / 0.67x |
+| Missing / hot reads vs LevelDB | 1.45x / 1.28x | 1.49x / 1.25x (unchanged: those paths do little checksumming) |
+
+- 69 tests pass, clean under both sanitizers. Crash test: 200 of 200 rounds,
+  **389,903** acknowledged writes verified, **0 lost**.
+
+**Being careful with the numbers.**
+- **Noise:** LevelDB's results moved 15 to 20% between runs on this 2-core
+  VM although its code never changed. So every comparison uses the median of
+  3 runs, and the "before" numbers come from rebuilding the exact Stage 3
+  code with the same benchmark program, not from an older single run.
+- **A fairness bug in the benchmark itself, caught before running it:** the
+  first draft settled LevelDB with `CompactRange`, which compacts everything
+  into one level, a better layout than either engine reaches on its own.
+  Replaced with waiting for LevelDB's own background work to finish (polling
+  its stats until they stop changing), and StrataKV likewise no longer
+  flushes early.
+- **Checking claims against the source:** the benchmark notes first said
+  LevelDB uses the hardware CRC. Its build log showed it was built *without*
+  Google's crc32c library, so it uses a multi-byte software table instead.
+  A guess about LevelDB's cache using one lock was also wrong (its
+  `ShardedLRUCache` has 16 shards like StrataKV's) and was removed.
+- **A surprise:** with the hardware CRC, scans in the in-process benchmark
+  became faster *without* the block cache (8.0 M entries/s) than with it
+  (5.7 M/s). The benchmark's files sit in the operating system's page cache,
+  so re-reading and re-checking a block is now cheaper than the cache's lock
+  and hash lookup. On a real disk the cache would matter far more.
+
+**Why LevelDB is still faster at reads, scans and writes** (from its design,
+not profiled): its blocks prefix-compress keys and use varint lengths (56 MB
+on disk against StrataKV's 64 MB, so more data per cached block), its blocks
+have restart points for binary search instead of a linear scan, and it
+batches concurrent writers into one log write.
+
+**What is next, if the project continues.** The profile already shows the
+next two hot spots: zero-filling read buffers before `pread` (`memset`, 16%)
+and the linear key scan inside a block (`memcmp`, 13%; restart points would
+fix it). Beyond that: group commit for concurrent writers, prefix
+compression, a public snapshot API, and reverse iteration.

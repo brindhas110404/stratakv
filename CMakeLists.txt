@@ -12,6 +12,7 @@ endif()
 
 option(STRATAKV_BUILD_TESTS "Build unit tests" ON)
 option(STRATAKV_BUILD_BENCH "Build benchmarks" ON)
+option(STRATAKV_COMPARE_LEVELDB "Download LevelDB and build the comparison benchmark" OFF)
 set(STRATAKV_SANITIZER "" CACHE STRING "Sanitizer to enable: address, thread, or empty")
 
 set(STRATAKV_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion)
@@ -93,4 +94,19 @@ if(STRATAKV_BUILD_BENCH)
 
   add_executable(stratakv_bench bench/db_bench.cc)
   target_link_libraries(stratakv_bench PRIVATE stratakv benchmark::benchmark)
+endif()
+
+# ---------------- StrataKV vs LevelDB (optional) ----------------
+if(STRATAKV_COMPARE_LEVELDB)
+  FetchContent_Declare(leveldb
+    GIT_REPOSITORY https://github.com/google/leveldb.git
+    GIT_TAG        1.23
+    GIT_SHALLOW    TRUE)
+  set(LEVELDB_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(LEVELDB_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+  set(LEVELDB_INSTALL OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(leveldb)
+
+  add_executable(compare_leveldb bench/compare_leveldb.cc)
+  target_link_libraries(compare_leveldb PRIVATE stratakv leveldb)
 endif()
