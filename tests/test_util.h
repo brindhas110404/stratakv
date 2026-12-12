@@ -2,8 +2,11 @@
 
 #include <unistd.h>
 
+#include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace stratakv::test {
 
@@ -26,6 +29,22 @@ class TempDir {
 
   const std::string& path() const { return path_; }
   std::string file(const std::string& name) const { return path_ + "/" + name; }
+
+  // Names of the files in the directory with the given extension, sorted.
+  std::vector<std::string> FilesWithExtension(const std::string& ext) const {
+    std::vector<std::string> out;
+    for (const auto& e : std::filesystem::directory_iterator(path_)) {
+      if (e.path().extension() == ext) out.push_back(e.path().filename().string());
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+  }
+
+  // Path of the current write-ahead log (there is exactly one).
+  std::string LogFile() const {
+    auto logs = FilesWithExtension(".log");
+    return logs.size() == 1 ? file(logs[0]) : std::string();
+  }
 
  private:
   std::string path_;

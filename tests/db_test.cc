@@ -135,7 +135,9 @@ TEST(DBTest, RecoversFromTornTailAndKeepsLaterWrites) {
     ASSERT_TRUE(db->Put({}, "b", "2").ok());
   }
   {
-    std::ofstream f(dir.file("wal.log"), std::ios::binary | std::ios::app);
+    std::string log = dir.LogFile();
+    ASSERT_FALSE(log.empty());
+    std::ofstream f(log, std::ios::binary | std::ios::app);
     f << "half a record";
   }
   {

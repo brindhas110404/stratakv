@@ -26,10 +26,15 @@ endif()
 
 # ---------------- library ----------------
 add_library(stratakv
+  src/bloom.cc
   src/crc32c.cc
   src/db.cc
+  src/file_util.cc
+  src/manifest.cc
   src/memtable.cc
   src/status.cc
+  src/table.cc
+  src/table_builder.cc
   src/wal.cc
 )
 target_include_directories(stratakv
@@ -50,10 +55,14 @@ if(STRATAKV_BUILD_TESTS)
 
   enable_testing()
   add_executable(stratakv_tests
+    tests/bloom_test.cc
     tests/crash_test.cc
     tests/crc32c_test.cc
     tests/db_test.cc
+    tests/flush_test.cc
+    tests/manifest_test.cc
     tests/skiplist_test.cc
+    tests/table_test.cc
     tests/wal_test.cc
   )
   target_include_directories(stratakv_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

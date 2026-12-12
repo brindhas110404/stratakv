@@ -3,12 +3,21 @@
 // A DB is a persistent, ordered map from byte-string keys to byte-string
 // values, stored in one directory.
 //
-// Week 1 scope: every write goes to a write-ahead log (WAL) on disk and then
-// to an in-memory sorted table (the memtable). On Open, the WAL is replayed to
-// rebuild the memtable, so acknowledged writes survive a process crash.
-// Flushing the memtable to sorted files on disk arrives in Week 2.
+// Write path: every write is appended to a write-ahead log (WAL) on disk,
+// then inserted into an in-memory sorted table (the memtable). When the
+// memtable grows past Options::write_buffer_size it is written out as an
+// immutable sorted file (an SSTable, with a Bloom filter), a fresh log is
+// started, and the MANIFEST is updated atomically to list the new file.
+//
+// Read path: memtable first (newest data), then table files from newest to
+// oldest. The first version found wins; a deletion marker means NotFound.
+//
+// Not yet implemented (Week 3): compaction. Table files accumulate, so reads
+// of keys in old files get slower as files pile up.
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -20,6 +29,29 @@ namespace stratakv {
 struct Options {
   // Create the database directory if it does not exist.
   bool create_if_missing = true;
+
+  // Approximate memtable size at which it is written to a table file.
+  // Bigger means fewer, larger files; smaller means less memory and faster
+  // recovery (less log to replay).
+  size_t write_buffer_size = 4 * 1024 * 1024;
+
+  // Target size of a data block inside a table file. A lookup reads one block.
+  size_t block_size = 4096;
+
+  // Bloom filter size per key in each table file. 10 bits gives about a 1%
+  // false-positive rate. 0 disables Bloom filters.
+  int bloom_bits_per_key = 10;
+};
+
+// Counters for tests, benchmarks and curiosity.
+struct DBStats {
+  uint64_t num_tables = 0;       // live table files
+  uint64_t table_bytes = 0;      // total size of live table files
+  uint64_t memtable_bytes = 0;   // approximate size of the current memtable
+  uint64_t flushes = 0;          // memtables written to tables since Open
+  uint64_t bloom_checks = 0;     // table lookups that consulted a Bloom filter
+  uint64_t bloom_skips = 0;      // ...where the filter said "not in this file"
+  uint64_t block_reads = 0;      // data blocks read from table files
 };
 
 struct WriteOptions {
@@ -55,6 +87,12 @@ class DB {
   // On success stores the value in *value and returns OK.
   // Returns NotFound if the key does not exist or was deleted.
   virtual Status Get(std::string_view key, std::string* value) = 0;
+
+  // Writes the current memtable to a table file now (normally this happens
+  // automatically when the memtable is full). Does nothing if it is empty.
+  virtual Status Flush() = 0;
+
+  virtual DBStats GetStats() = 0;
 };
 
 }  // namespace stratakv

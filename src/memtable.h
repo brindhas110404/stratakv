@@ -18,14 +18,10 @@
 #include <string>
 #include <string_view>
 
+#include "internal_key.h"
 #include "skiplist.h"
 
 namespace stratakv {
-
-using SequenceNumber = uint64_t;
-constexpr SequenceNumber kMaxSequenceNumber = UINT64_MAX;
-
-enum class ValueType : uint8_t { kDeletion = 0, kValue = 1 };
 
 struct MemEntry {
   std::string user_key;

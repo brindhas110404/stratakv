@@ -13,6 +13,11 @@
 // A key the child was writing when it died may or may not be present (it was
 // never acknowledged), but nothing acknowledged may be missing.
 //
+// The child uses a tiny write buffer (16 KB), so the memtable is flushed to a
+// table file every hundred or so writes. Kills therefore also land in the
+// middle of flushes: while a table file is half written, between writing it
+// and updating the MANIFEST, and so on.
+//
 // Set STRATAKV_CRASH_ROUNDS to run more rounds (default 30).
 #include <fcntl.h>
 #include <poll.h>
@@ -40,9 +45,16 @@ std::string ValueFor(uint64_t i) {
   return "value-" + std::to_string(i) + "-" + std::string(i % 97, static_cast<char>('a' + i % 26));
 }
 
+Options CrashOptions() {
+  Options o;
+  o.write_buffer_size = 16 * 1024;
+  o.block_size = 1024;
+  return o;
+}
+
 [[noreturn]] void ChildWriter(const std::string& path, uint64_t start, int ack_fd) {
   std::unique_ptr<DB> db;
-  if (!DB::Open(Options{}, path, &db).ok()) _exit(2);
+  if (!DB::Open(CrashOptions(), path, &db).ok()) _exit(2);
   for (uint64_t i = start;; ++i) {
     if (!db->Put(WriteOptions{}, KeyFor(i), ValueFor(i)).ok()) _exit(3);
     if (::write(ack_fd, &i, sizeof(i)) != static_cast<ssize_t>(sizeof(i))) _exit(4);
@@ -110,7 +122,7 @@ TEST(CrashTest, AcknowledgedWritesSurviveKill9) {
 
     // Reopen and verify.
     std::unique_ptr<DB> db;
-    Status s = DB::Open(Options{}, dir.path(), &db);
+    Status s = DB::Open(CrashOptions(), dir.path(), &db);
     ASSERT_TRUE(s.ok()) << "round " << round << ": " << s.ToString();
     std::string v;
     for (int64_t i = static_cast<int64_t>(next_key); i <= max_acked; ++i) {
@@ -129,11 +141,17 @@ TEST(CrashTest, AcknowledgedWritesSurviveKill9) {
     next_key = in_flight_landed ? after + 1 : after;
   }
 
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(CrashOptions(), dir.path(), &db).ok());
+  const uint64_t tables = db->GetStats().num_tables;
+  EXPECT_GT(tables, 0u) << "the crash test should have exercised flushes";
+
   RecordProperty("rounds", rounds);
   RecordProperty("acknowledged_writes_verified", static_cast<int>(total_verified));
   std::printf("[ crash    ] %d/%d kill -9 rounds recovered, %llu acknowledged writes verified, "
-              "%d rounds ended without the in-flight write\n",
-              rounds, rounds, static_cast<unsigned long long>(total_verified), rounds_without_inflight);
+              "%d rounds ended without the in-flight write, %llu table files at the end\n",
+              rounds, rounds, static_cast<unsigned long long>(total_verified), rounds_without_inflight,
+              static_cast<unsigned long long>(tables));
 }
 
 }  // namespace

@@ -9,6 +9,7 @@
 
 #include "coding.h"
 #include "crc32c.h"
+#include "file_util.h"
 
 namespace stratakv {
 namespace {
@@ -68,13 +69,7 @@ Status WalWriter::AddRecord(std::string_view payload, bool sync) {
 
 Status WalWriter::Sync() {
   if (fd_ < 0) return Status::IOError("WAL is not open");
-#if defined(__APPLE__)
-  // On macOS, fsync() does not force the drive to flush its cache;
-  // F_FULLFSYNC does. Fall back to fsync if the filesystem refuses.
-  if (::fcntl(fd_, F_FULLFSYNC) == 0) return Status::OK();
-#endif
-  if (::fsync(fd_) != 0) return ErrnoStatus("fsync " + path_, errno);
-  return Status::OK();
+  return SyncFd(fd_, path_);  // F_FULLFSYNC on macOS, see file_util.h
 }
 
 Status WalWriter::Close() {
